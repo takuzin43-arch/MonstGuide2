@@ -1,0 +1,65 @@
+name: MonstGuide
+options:
+  bundleIdPrefix: com.example
+  deploymentTarget:
+    iOS: "15.0"
+
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    TARGETED_DEVICE_FAMILY: "1"
+    MARKETING_VERSION: "1.0"
+    CURRENT_PROJECT_VERSION: "1"
+    CODE_SIGNING_ALLOWED: "NO"
+    CODE_SIGNING_REQUIRED: "NO"
+    CODE_SIGN_IDENTITY: ""
+
+targets:
+  MonstGuide:
+    type: application
+    platform: iOS
+    sources:
+      - path: Sources/App
+      - path: Sources/Shared
+    dependencies:
+      - target: MonstBroadcastExtension
+        embed: true
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.example.monstguide
+    entitlements:
+      path: MonstGuide.entitlements
+      properties:
+        com.apple.security.application-groups:
+          - group.com.example.monstguide
+    info:
+      path: Sources/App/Info.plist
+      properties:
+        CFBundleDisplayName: MonstGuide
+        UILaunchScreen: {}
+        UIBackgroundModes:
+          - audio
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+
+  MonstBroadcastExtension:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: Sources/BroadcastExtension
+      - path: Sources/Shared
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.example.monstguide.MonstBroadcastExtension
+    entitlements:
+      path: MonstBroadcastExtension.entitlements
+      properties:
+        com.apple.security.application-groups:
+          - group.com.example.monstguide
+    info:
+      path: Sources/BroadcastExtension/Info.plist
+      properties:
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.broadcast-services-upload
+          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).SampleHandler
+          RPBroadcastProcessMode: RPBroadcastProcessModeSampleBuffer
