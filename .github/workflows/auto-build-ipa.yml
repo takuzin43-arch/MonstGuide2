@@ -1,0 +1,52 @@
+name: Build MonstGuide IPA
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+
+jobs:
+  build:
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Build unsigned app
+        run: |
+          xcodebuild \
+            -project MonstGuide.xcodeproj \
+            -scheme MonstGuide \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            clean build
+
+      - name: Embed entitlements and package IPA
+        run: |
+          APP_PATH="build/Build/Products/Release-iphoneos/MonstGuide.app"
+          EXT_PATH="$APP_PATH/PlugIns/MonstBroadcastExtension.appex"
+
+          # SideStore再署名時にApp Groupsを引き継ぐためアドホック署名で権限を焼き込む
+          codesign --force --sign - --entitlements MonstBroadcastExtension.entitlements "$EXT_PATH"
+          codesign --force --sign - --entitlements MonstGuide.entitlements "$APP_PATH"
+
+          mkdir -p Payload
+          cp -r "$APP_PATH" Payload/
+          zip -r MonstGuide.ipa Payload
+
+      - name: Upload MonstGuide.ipa
+        uses: actions/upload-artifact@v4
+        with:
+          name: MonstGuide-IPA
+          path: MonstGuide.ipa
