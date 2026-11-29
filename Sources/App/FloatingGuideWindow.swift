@@ -204,9 +204,15 @@ final class PiPGuideController: NSObject,
             var headerText = (shotType == .reflect) ? "● 反射" : "● 貫通"
             if let a = arrow, a.detected && isReceiving {
                 let deg = atan2(-a.dirY, a.dirX) * 180.0 / .pi
-                let lockBadge = a.originLocked
-                    ? (slotLabel.isEmpty ? " [自動✓]" : " [\(slotLabel)✓]")
-                    : " [推定]"
+                let lockBadge: String
+                switch a.lockMode {
+                case 2:
+                    lockBadge = slotLabel.isEmpty ? " [軸✓]" : " [\(slotLabel)軸✓]"
+                case 1:
+                    lockBadge = slotLabel.isEmpty ? " [自動✓]" : " [\(slotLabel)✓]"
+                default:
+                    lockBadge = " [推定]"
+                }
                 headerText += String(format: " %.1f°%@", deg, lockBadge)
             } else if isReceiving {
                 headerText += slotLabel.isEmpty ? " 受信中(\(rxCount))" : " 待機 [手番:\(slotLabel)]"
@@ -218,7 +224,7 @@ final class PiPGuideController: NSObject,
             (headerText as NSString).draw(
                 at: CGPoint(x: 14, y: 12),
                 withAttributes: [
-                    .font: UIFont.monospacedSystemFont(ofSize: 14, weight: .bold),
+                    .font: UIFont.monospacedSystemFont(ofSize: 13.5, weight: .bold),
                     .foregroundColor: modeColor
                 ]
             )
@@ -269,7 +275,7 @@ final class PiPGuideController: NSObject,
                     }
                 }
             } else if let a = arrow, isReceiving, a.standbyX >= 0, a.standbyY >= 0 {
-                // 待機中：識別済みの手番キャラ位置に照準マーカーを表示
+                // 待機中：識別済みの手番キャラ位置に点線の照準円を表示
                 let px = boardFrame.minX + a.standbyX * boardFrame.width
                 let py = boardFrame.minY + a.standbyY * boardFrame.height
                 ctx.setStrokeColor(modeColor.withAlphaComponent(0.75).cgColor)
