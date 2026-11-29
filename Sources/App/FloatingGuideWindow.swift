@@ -190,35 +190,41 @@ final class PiPGuideController: NSObject,
             }
             ctx.strokePath()
 
-            // 壁枠（矢印色と被らない薄紫白）
+            // 壁枠（薄紫白）
             ctx.setStrokeColor(UIColor(red: 0.78, green: 0.76, blue: 1.0, alpha: 0.90).cgColor)
             ctx.setLineWidth(2.5)
             ctx.stroke(boardFrame)
 
-            // 矢印色（青系185~245° / 暖色系342~58°）と完全に分離した安全色を使用
+            // 矢印の全色域と被らない安全色
             let modeColor = (shotType == .reflect)
-                ? UIColor(red: 1.0, green: 0.28, blue: 0.82, alpha: 1) // 反射：マゼンタピンク (Hue 315°)
-                : UIColor(red: 0.25, green: 1.0, blue: 0.45, alpha: 1) // 貫通：ライムグリーン (Hue 136°)
+                ? UIColor(red: 1.0, green: 0.25, blue: 0.85, alpha: 1) // 反射：マゼンタピンク
+                : UIColor(red: 0.92, green: 0.88, blue: 1.0, alpha: 1) // 貫通：ラベンダーホワイト
 
+            let slotLabel = SharedArrowState.slotText(arrow?.activeSlot ?? 0)
             var headerText = (shotType == .reflect) ? "● 反射" : "● 貫通"
             if let a = arrow, a.detected && isReceiving {
                 let deg = atan2(-a.dirY, a.dirX) * 180.0 / .pi
-                headerText += String(format: "  %.1f°", deg)
+                let lockBadge = a.originLocked
+                    ? (slotLabel.isEmpty ? " [自動✓]" : " [\(slotLabel)✓]")
+                    : " [推定]"
+                headerText += String(format: " %.1f°%@", deg, lockBadge)
             } else if isReceiving {
-                headerText += "  受信中(\(rxCount))"
+                headerText += slotLabel.isEmpty ? " 受信中(\(rxCount))" : " 待機 [手番:\(slotLabel)]"
             } else {
-                headerText += "  録画待機中"
+                headerText += " 録画待機中"
             }
 
             UIGraphicsPushContext(ctx)
             (headerText as NSString).draw(
-                at: CGPoint(x: 16, y: 12),
+                at: CGPoint(x: 14, y: 12),
                 withAttributes: [
-                    .font: UIFont.monospacedSystemFont(ofSize: 15, weight: .bold),
+                    .font: UIFont.monospacedSystemFont(ofSize: 14, weight: .bold),
                     .foregroundColor: modeColor
                 ]
             )
             UIGraphicsPopContext()
+
+            let ballR = cal.ballRadiusNorm * boardFrame.width
 
             if let a = arrow, a.detected && isReceiving {
                 let pathPoints = TrajectoryCalculator.calculate(
@@ -243,7 +249,6 @@ final class PiPGuideController: NSObject,
                     }
                     ctx.strokePath()
 
-                    let ballR = cal.ballRadiusNorm * boardFrame.width
                     ctx.setLineDash(phase: 0, lengths: [])
                     for (i, pt) in pathPoints.enumerated() {
                         let px = boardFrame.minX + pt.x * boardFrame.width
@@ -263,6 +268,17 @@ final class PiPGuideController: NSObject,
                         }
                     }
                 }
+            } else if let a = arrow, isReceiving, a.standbyX >= 0, a.standbyY >= 0 {
+                // 待機中：識別済みの手番キャラ位置に照準マーカーを表示
+                let px = boardFrame.minX + a.standbyX * boardFrame.width
+                let py = boardFrame.minY + a.standbyY * boardFrame.height
+                ctx.setStrokeColor(modeColor.withAlphaComponent(0.75).cgColor)
+                ctx.setLineWidth(1.8)
+                ctx.setLineDash(phase: 0, lengths: [4, 3])
+                ctx.strokeEllipse(in: CGRect(x: px - ballR, y: py - ballR, width: ballR * 2, height: ballR * 2))
+                ctx.setLineDash(phase: 0, lengths: [])
+                ctx.setFillColor(modeColor.cgColor)
+                ctx.fillEllipse(in: CGRect(x: px - 3, y: py - 3, width: 6, height: 6))
             }
         }
         CVPixelBufferUnlockBaseAddress(buffer, [])
