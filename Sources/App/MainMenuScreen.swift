@@ -21,7 +21,7 @@ class ViewController: UIViewController {
 
     private func setupUI() {
         previewBox.translatesAutoresizingMaskIntoConstraints = false
-        previewBox.backgroundColor = UIColor(red: 0.07, green: 0.09, blue: 0.13, alpha: 1)
+        previewBox.backgroundColor = UIColor(red: 0.08, green: 0.09, blue: 0.13, alpha: 1)
         previewBox.layer.cornerRadius = 12
         previewBox.clipsToBounds = true
         previewBox.layer.addSublayer(pipGuide.displayLayer)
@@ -56,7 +56,7 @@ class ViewController: UIViewController {
 
         let calibrateButton = UIButton(type: .system)
         calibrateButton.translatesAutoresizingMaskIntoConstraints = false
-        calibrateButton.setTitle("壁・ボール半径をスクショで校正（誤差補正）", for: .normal)
+        calibrateButton.setTitle("公式ガイドのスクショで壁・半径を校正", for: .normal)
         calibrateButton.titleLabel?.font = .boldSystemFont(ofSize: 14)
         calibrateButton.setTitleColor(.systemGreen, for: .normal)
         calibrateButton.backgroundColor = .secondarySystemBackground
@@ -140,7 +140,7 @@ class ViewController: UIViewController {
     }
 }
 
-// MARK: - スクショ合わせ込み校正画面
+// MARK: - 公式ガイド基準のスクショ校正画面
 final class CalibrationViewController: UIViewController, PHPickerViewControllerDelegate {
 
     var onSaved: (() -> Void)?
@@ -148,8 +148,16 @@ final class CalibrationViewController: UIViewController, PHPickerViewControllerD
     private var cal = AppGroupStore.loadCalibration()
     private let imageView = UIImageView()
     private let wallLayer = CAShapeLayer()
+    private let guidePathLayer = CAShapeLayer()
     private let ballLayer = CAShapeLayer()
-    private var sampleBallNorm = CGPoint(x: 0.5, y: 0.5)
+    private let aimLayer = CAShapeLayer()
+
+    // 盤面内の正規化座標（オレンジ＝自キャラ中心、黄＝ガイド方向の照準点）
+    private var sampleBallNorm = CGPoint(x: 0.21, y: 0.89)
+    private var aimPointNorm = CGPoint(x: 0.045, y: 0.71)
+
+    private enum DragTarget { case none, ball, aim }
+    private var dragTarget: DragTarget = .none
 
     private var sliders: [(UISlider, UILabel, String)] = []
 
@@ -172,12 +180,17 @@ final class CalibrationViewController: UIViewController, PHPickerViewControllerD
         topBar.distribution = .equalSpacing
 
         let closeBtn = UIButton(type: .system)
-        closeBtn.setTitle("キャンセル", for: .normal)
+        closeBtn.setTitle("戻る", for: .normal)
         closeBtn.addTarget(self, action: #selector(didTapClose), for: .touchUpInside)
+
+        let resetBtn = UIButton(type: .system)
+        resetBtn.setTitle("標準値", for: .normal)
+        resetBtn.setTitleColor(.systemOrange, for: .normal)
+        resetBtn.addTarget(self, action: #selector(didTapResetDefault), for: .touchUpInside)
 
         let pickBtn = UIButton(type: .system)
         pickBtn.setTitle("スクショ読込", for: .normal)
-        pickBtn.titleLabel?.font = .boldSystemFont(ofSize: 15)
+        pickBtn.titleLabel?.font = .boldSystemFont(ofSize: 14)
         pickBtn.addTarget(self, action: #selector(didTapPickImage), for: .touchUpInside)
 
         let saveBtn = UIButton(type: .system)
@@ -186,6 +199,7 @@ final class CalibrationViewController: UIViewController, PHPickerViewControllerD
         saveBtn.addTarget(self, action: #selector(didTapSave), for: .touchUpInside)
 
         topBar.addArrangedSubview(closeBtn)
+        topBar.addArrangedSubview(resetBtn)
         topBar.addArrangedSubview(pickBtn)
         topBar.addArrangedSubview(saveBtn)
         view.addSubview(topBar)
@@ -196,7 +210,7 @@ final class CalibrationViewController: UIViewController, PHPickerViewControllerD
         imageView.isUserInteractionEnabled = true
         view.addSubview(imageView)
 
-        let pan = UIPanGestureRecognizer(target: self, action: #selector(handleBallDrag(_:)))
+        let pan = UIPanGestureRecognizer(target: self, action: #selector(handleDrag(_:)))
         imageView.addGestureRecognizer(pan)
 
         wallLayer.strokeColor = UIColor.systemGreen.cgColor
@@ -204,31 +218,42 @@ final class CalibrationViewController: UIViewController, PHPickerViewControllerD
         wallLayer.lineWidth = 2.0
         imageView.layer.addSublayer(wallLayer)
 
+        guidePathLayer.strokeColor = UIColor(red: 1.0, green: 0.25, blue: 0.85, alpha: 0.95).cgColor
+        guidePathLayer.fillColor = UIColor.clear.cgColor
+        guidePathLayer.lineWidth = 2.2
+        guidePathLayer.lineDashPattern = [6, 4]
+        imageView.layer.addSublayer(guidePathLayer)
+
         ballLayer.strokeColor = UIColor.systemOrange.cgColor
         ballLayer.fillColor = UIColor.systemOrange.withAlphaComponent(0.28).cgColor
         ballLayer.lineWidth = 2.0
         imageView.layer.addSublayer(ballLayer)
 
+        aimLayer.strokeColor = UIColor.systemYellow.cgColor
+        aimLayer.fillColor = UIColor.systemYellow.withAlphaComponent(0.35).cgColor
+        aimLayer.lineWidth = 2.0
+        imageView.layer.addSublayer(aimLayer)
+
         let controlsStack = UIStackView()
         controlsStack.translatesAutoresizingMaskIntoConstraints = false
         controlsStack.axis = .vertical
-        controlsStack.spacing = 6
+        controlsStack.spacing = 5
         view.addSubview(controlsStack)
 
         let hint = UILabel()
-        hint.text = "緑枠を4辺の壁に合わせ、オレンジ円を自キャラにドラッグして半径を一致させてください"
+        hint.text = "オレンジ円を自キャラ中心、黄色円を公式ガイド折れ曲がり点へドラッグし、ピンク点線が公式ガイドと重なるよう壁・半径を合わせて保存"
         hint.font = .systemFont(ofSize: 11)
         hint.textColor = .secondaryLabel
         hint.numberOfLines = 0
         controlsStack.addArrangedSubview(hint)
 
         let specs: [(String, Float, Float, Float)] = [
-            ("左壁", 0.00, 0.20, Float(cal.left)),
-            ("右壁", 0.80, 1.00, Float(cal.right)),
-            ("上壁", 0.05, 0.35, Float(cal.top)),
-            ("下壁", 0.60, 0.92, Float(cal.bottom)),
-            ("ボール半径", 0.025, 0.070, Float(cal.ballRadiusNorm)),
-            ("始点補正", -0.080, 0.040, Float(cal.originOffsetNorm))
+            ("左壁", 0.000, 0.150, Float(cal.left)),
+            ("右壁", 0.850, 1.000, Float(cal.right)),
+            ("上壁", 0.050, 0.250, Float(cal.top)),
+            ("下壁", 0.550, 0.850, Float(cal.bottom)),
+            ("ボール半径", 0.025, 0.065, Float(cal.ballRadiusNorm)),
+            ("始点補正", -0.080, 0.220, Float(cal.originOffsetNorm))
         ]
 
         for (index, spec) in specs.enumerated() {
@@ -243,7 +268,7 @@ final class CalibrationViewController: UIViewController, PHPickerViewControllerD
             let s = UISlider()
             s.minimumValue = spec.1
             s.maximumValue = spec.2
-            s.value = spec.3
+            s.value = min(max(spec.3, spec.1), spec.2)
             s.tag = index
             s.addTarget(self, action: #selector(sliderChanged(_:)), for: .valueChanged)
 
@@ -282,26 +307,72 @@ final class CalibrationViewController: UIViewController, PHPickerViewControllerD
         return CGRect(x: (vs.width - w) * 0.5, y: (vs.height - h) * 0.5, width: w, height: h)
     }
 
-    private func updateOverlay() {
+    private func currentWallRect() -> CGRect {
         let imgRect = imageRectInView()
-        let wallRect = CGRect(
+        return CGRect(
             x: imgRect.minX + imgRect.width * cal.left,
             y: imgRect.minY + imgRect.height * cal.top,
             width: imgRect.width * cal.width,
             height: imgRect.height * cal.height
         )
+    }
+
+    private func updateOverlay() {
+        let wallRect = currentWallRect()
+        guard wallRect.width > 5, wallRect.height > 5 else { return }
+
         wallLayer.path = UIBezierPath(rect: wallRect).cgPath
 
         let r = wallRect.width * cal.ballRadiusNorm
-        let cx = wallRect.minX + wallRect.width * sampleBallNorm.x
-        let cy = wallRect.minY + wallRect.height * sampleBallNorm.y
-        ballLayer.path = UIBezierPath(ovalIn: CGRect(x: cx - r, y: cy - r, width: r * 2, height: r * 2)).cgPath
+        let bx = wallRect.minX + wallRect.width * sampleBallNorm.x
+        let by = wallRect.minY + wallRect.height * sampleBallNorm.y
+        ballLayer.path = UIBezierPath(ovalIn: CGRect(x: bx - r, y: by - r, width: r * 2, height: r * 2)).cgPath
+
+        let ax = wallRect.minX + wallRect.width * aimPointNorm.x
+        let ay = wallRect.minY + wallRect.height * aimPointNorm.y
+        let aimR: CGFloat = 10
+        aimLayer.path = UIBezierPath(ovalIn: CGRect(x: ax - aimR, y: ay - aimR, width: aimR * 2, height: aimR * 2)).cgPath
+
+        // 現在の壁・半径で公式ガイドと同じ軌道になるかプレビュー描画
+        let boardAspect = wallRect.height / wallRect.width
+        let dirX = ax - bx
+        let dirY = ay - by
+        let pts = TrajectoryCalculator.calculate(
+            start: sampleBallNorm,
+            dirX: dirX,
+            dirY: dirY,
+            aspectRatio: boardAspect,
+            ballRadiusNorm: cal.ballRadiusNorm,
+            shotType: .pierce,
+            maxBounces: 4
+        )
+        let path = UIBezierPath()
+        for (i, pt) in pts.enumerated() {
+            let px = wallRect.minX + pt.x * wallRect.width
+            let py = wallRect.minY + pt.y * wallRect.height
+            if i == 0 { path.move(to: CGPoint(x: px, y: py)) }
+            else { path.addLine(to: CGPoint(x: px, y: py)) }
+        }
+        guidePathLayer.path = path.cgPath
     }
 
     private func refreshLabels() {
         for (s, lbl, name) in sliders {
             lbl.text = String(format: "%@: %.3f", name, s.value)
         }
+    }
+
+    @objc private func didTapResetDefault() {
+        cal = .defaultValue
+        let vals: [Float] = [
+            Float(cal.left), Float(cal.right), Float(cal.top),
+            Float(cal.bottom), Float(cal.ballRadiusNorm), Float(cal.originOffsetNorm)
+        ]
+        for (i, v) in vals.enumerated() where i < sliders.count {
+            sliders[i].0.value = min(max(v, sliders[i].0.minimumValue), sliders[i].0.maximumValue)
+        }
+        refreshLabels()
+        updateOverlay()
     }
 
     @objc private func sliderChanged(_ sender: UISlider) {
@@ -319,20 +390,31 @@ final class CalibrationViewController: UIViewController, PHPickerViewControllerD
         updateOverlay()
     }
 
-    @objc private func handleBallDrag(_ gesture: UIPanGestureRecognizer) {
+    @objc private func handleDrag(_ gesture: UIPanGestureRecognizer) {
         let loc = gesture.location(in: imageView)
-        let imgRect = imageRectInView()
-        let wallRect = CGRect(
-            x: imgRect.minX + imgRect.width * cal.left,
-            y: imgRect.minY + imgRect.height * cal.top,
-            width: imgRect.width * cal.width,
-            height: imgRect.height * cal.height
-        )
+        let wallRect = currentWallRect()
         guard wallRect.width > 1, wallRect.height > 1 else { return }
-        sampleBallNorm = CGPoint(
-            x: min(max((loc.x - wallRect.minX) / wallRect.width, 0.05), 0.95),
-            y: min(max((loc.y - wallRect.minY) / wallRect.height, 0.05), 0.95)
-        )
+
+        if gesture.state == .began {
+            let bx = wallRect.minX + wallRect.width * sampleBallNorm.x
+            let by = wallRect.minY + wallRect.height * sampleBallNorm.y
+            let ax = wallRect.minX + wallRect.width * aimPointNorm.x
+            let ay = wallRect.minY + wallRect.height * aimPointNorm.y
+            let dBall = hypot(loc.x - bx, loc.y - by)
+            let dAim = hypot(loc.x - ax, loc.y - ay)
+            dragTarget = (dAim < dBall) ? .aim : .ball
+        } else if gesture.state == .ended || gesture.state == .cancelled {
+            dragTarget = .none
+            return
+        }
+
+        let nx = min(max((loc.x - wallRect.minX) / wallRect.width, 0.01), 0.99)
+        let ny = min(max((loc.y - wallRect.minY) / wallRect.height, 0.01), 0.99)
+        switch dragTarget {
+        case .ball: sampleBallNorm = CGPoint(x: nx, y: ny)
+        case .aim:  aimPointNorm = CGPoint(x: nx, y: ny)
+        case .none: break
+        }
         updateOverlay()
     }
 
