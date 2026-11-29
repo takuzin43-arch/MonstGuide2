@@ -10,7 +10,7 @@ final class PiPGuideController: NSObject,
 
     let displayLayer = AVSampleBufferDisplayLayer()
     private var pipController: AVPictureInPictureController?
-    private(set) var shotType: ShotType = .reflect
+    private(set) var shotType: ShotType = AppGroupStore.loadShotType()
     private let renderSize = CGSize(width: 340, height: 480)
 
     private let udpReceiver = LocalUDPReceiver()
@@ -25,6 +25,7 @@ final class PiPGuideController: NSObject,
         setupTimebase()
         setupPiP()
         registerDarwinNotification()
+        AppGroupStore.saveShotType(shotType)
         startUDPAndHeartbeat()
         renderFrame(arrow: nil)
     }
@@ -81,6 +82,7 @@ final class PiPGuideController: NSObject,
                     if let calData = try? JSONEncoder().encode(AppGroupStore.loadCalibration()) {
                         LocalUDPLink.send(calData, toPort: LocalUDPLink.calibrationPort)
                     }
+                    LocalUDPLink.send(Data([UInt8(self.shotType.rawValue)]), toPort: LocalUDPLink.shotTypePort)
                 }
                 self.renderFrame(arrow: state)
             }
@@ -97,12 +99,14 @@ final class PiPGuideController: NSObject,
     func startPiP() {
         guard let pip = pipController, !pip.isPictureInPictureActive else { return }
         SilentAudioKeepAlive.shared.start()
+        AppGroupStore.saveShotType(shotType)
         renderFrame(arrow: latestArrow ?? AppGroupStore.loadArrow())
         pip.startPictureInPicture()
     }
 
     func toggleShotType() {
         shotType = (shotType == .reflect) ? .pierce : .reflect
+        AppGroupStore.saveShotType(shotType)
         renderFrame(arrow: latestArrow ?? AppGroupStore.loadArrow())
     }
 
@@ -200,31 +204,21 @@ final class PiPGuideController: NSObject,
                 ? UIColor(red: 1.0, green: 0.25, blue: 0.85, alpha: 1) // 反射：マゼンタピンク
                 : UIColor(red: 0.92, green: 0.88, blue: 1.0, alpha: 1) // 貫通：ラベンダーホワイト
 
-            let slotLabel = SharedArrowState.slotText(arrow?.activeSlot ?? 0)
             var headerText = (shotType == .reflect) ? "● 反射" : "● 貫通"
             if let a = arrow, a.detected && isReceiving {
                 let deg = atan2(-a.dirY, a.dirX) * 180.0 / .pi
-                let lockBadge: String
-                switch a.lockMode {
-                case 2:
-                    lockBadge = slotLabel.isEmpty ? " [軸✓]" : " [\(slotLabel)軸✓]"
-                case 1:
-                    lockBadge = slotLabel.isEmpty ? " [自動✓]" : " [\(slotLabel)✓]"
-                default:
-                    lockBadge = " [推定]"
-                }
-                headerText += String(format: " %.1f°%@", deg, lockBadge)
+                headerText += String(format: "  %.1f°", deg)
             } else if isReceiving {
-                headerText += slotLabel.isEmpty ? " 受信中(\(rxCount))" : " 待機 [手番:\(slotLabel)]"
+                headerText += "  受信中(\(rxCount))"
             } else {
-                headerText += " 録画待機中"
+                headerText += "  録画待機中"
             }
 
             UIGraphicsPushContext(ctx)
             (headerText as NSString).draw(
-                at: CGPoint(x: 14, y: 12),
+                at: CGPoint(x: 16, y: 12),
                 withAttributes: [
-                    .font: UIFont.monospacedSystemFont(ofSize: 13.5, weight: .bold),
+                    .font: UIFont.monospacedSystemFont(ofSize: 14, weight: .bold),
                     .foregroundColor: modeColor
                 ]
             )
@@ -274,17 +268,6 @@ final class PiPGuideController: NSObject,
                         }
                     }
                 }
-            } else if let a = arrow, isReceiving, a.standbyX >= 0, a.standbyY >= 0 {
-                // 待機中：識別済みの手番キャラ位置に点線の照準円を表示
-                let px = boardFrame.minX + a.standbyX * boardFrame.width
-                let py = boardFrame.minY + a.standbyY * boardFrame.height
-                ctx.setStrokeColor(modeColor.withAlphaComponent(0.75).cgColor)
-                ctx.setLineWidth(1.8)
-                ctx.setLineDash(phase: 0, lengths: [4, 3])
-                ctx.strokeEllipse(in: CGRect(x: px - ballR, y: py - ballR, width: ballR * 2, height: ballR * 2))
-                ctx.setLineDash(phase: 0, lengths: [])
-                ctx.setFillColor(modeColor.cgColor)
-                ctx.fillEllipse(in: CGRect(x: px - 3, y: py - 3, width: 6, height: 6))
             }
         }
         CVPixelBufferUnlockBaseAddress(buffer, [])
@@ -336,6 +319,7 @@ final class PiPGuideController: NSObject,
 
     func pictureInPictureControllerWillStartPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
         SilentAudioKeepAlive.shared.start()
+        AppGroupStore.saveShotType(shotType)
         renderFrame(arrow: latestArrow)
     }
 
