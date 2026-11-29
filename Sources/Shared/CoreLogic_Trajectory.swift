@@ -13,32 +13,86 @@ struct BoardCalibration: Codable {
     var right: CGFloat            // 右壁 (0.0 ~ 1.0)
     var bottom: CGFloat           // 下壁 (0.0 ~ 1.0)
     var ballRadiusNorm: CGFloat   // 盤面幅に対するボール半径比率
-    var originOffsetNorm: CGFloat // 検出した矢印根元からボール中心への前後オフセット
+    var originOffsetNorm: CGFloat // 尾端推定フォールバック時のみ使用する微調整値
 
     var width: CGFloat { max(0.1, right - left) }
     var height: CGFloat { max(0.1, bottom - top) }
 
     static let defaultValue = BoardCalibration(
-        left: 0.04,
-        top: 0.15,
-        right: 0.96,
-        bottom: 0.77,
+        left: 0.005,
+        top: 0.125,
+        right: 0.995,
+        bottom: 0.685,
         ballRadiusNorm: 0.044,
-        originOffsetNorm: -0.020
+        originOffsetNorm: 0.000
     )
 }
 
 struct SharedArrowState: Codable {
     var detected: Bool
-    var originX: CGFloat     // 盤面内の正規化座標 (0.0 ~ 1.0)
-    var originY: CGFloat     // 盤面内の正規化座標 (0.0 ~ 1.0)
-    var dirX: CGFloat        // 実ピクセル空間の単位方向ベクトルX
-    var dirY: CGFloat        // 実ピクセル空間の単位方向ベクトルY
-    var boardAspect: CGFloat // 実機盤面の正確な縦横比 (盤面高px / 盤面幅px)
+    var originX: CGFloat       // 盤面内の正規化座標 (0.0 ~ 1.0)
+    var originY: CGFloat       // 盤面内の正規化座標 (0.0 ~ 1.0)
+    var dirX: CGFloat          // 実ピクセル空間の単位方向ベクトルX
+    var dirY: CGFloat          // 実ピクセル空間の単位方向ベクトルY
+    var boardAspect: CGFloat   // 実機盤面の正確な縦横比 (盤面高px / 盤面幅px)
     var timestamp: TimeInterval
+    var activeSlot: Int        // 0:未特定, 1:1st, 2:2nd, 3:3rd, 4:4th
+    var originLocked: Bool     // true:手番キャラ識別で始点ロック, false:矢印尾端推定
+    var standbyX: CGFloat      // 待機中に捕捉した手番キャラX (未捕捉時は -1)
+    var standbyY: CGFloat      // 待機中に捕捉した手番キャラY (未捕捉時は -1)
+
+    init(
+        detected: Bool,
+        originX: CGFloat,
+        originY: CGFloat,
+        dirX: CGFloat,
+        dirY: CGFloat,
+        boardAspect: CGFloat,
+        timestamp: TimeInterval,
+        activeSlot: Int = 0,
+        originLocked: Bool = false,
+        standbyX: CGFloat = -1,
+        standbyY: CGFloat = -1
+    ) {
+        self.detected = detected
+        self.originX = originX
+        self.originY = originY
+        self.dirX = dirX
+        self.dirY = dirY
+        self.boardAspect = boardAspect
+        self.timestamp = timestamp
+        self.activeSlot = activeSlot
+        self.originLocked = originLocked
+        self.standbyX = standbyX
+        self.standbyY = standbyY
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        detected = try c.decode(Bool.self, forKey: .detected)
+        originX = try c.decode(CGFloat.self, forKey: .originX)
+        originY = try c.decode(CGFloat.self, forKey: .originY)
+        dirX = try c.decode(CGFloat.self, forKey: .dirX)
+        dirY = try c.decode(CGFloat.self, forKey: .dirY)
+        boardAspect = try c.decode(CGFloat.self, forKey: .boardAspect)
+        timestamp = try c.decode(TimeInterval.self, forKey: .timestamp)
+        activeSlot = try c.decodeIfPresent(Int.self, forKey: .activeSlot) ?? 0
+        originLocked = try c.decodeIfPresent(Bool.self, forKey: .originLocked) ?? false
+        standbyX = try c.decodeIfPresent(CGFloat.self, forKey: .standbyX) ?? -1
+        standbyY = try c.decodeIfPresent(CGFloat.self, forKey: .standbyY) ?? -1
+    }
+
+    static func slotText(_ slot: Int) -> String {
+        switch slot {
+        case 1: return "1st"
+        case 2: return "2nd"
+        case 3: return "3rd"
+        case 4: return "4th"
+        default: return ""
+        }
+    }
 }
 
-/// SideStore環境でApp Groupsが制限されても確実に動作する端末内ローカル通信
 enum LocalUDPLink {
     static let arrowPort: UInt16 = 49281
     static let calibrationPort: UInt16 = 49282
@@ -162,9 +216,7 @@ enum AppGroupStore {
 
     static func saveArrow(_ state: SharedArrowState) {
         guard let data = try? JSONEncoder().encode(state) else { return }
-        // 1. 端末内UDPで即時送信（SideStore環境でも確実に到達）
         LocalUDPLink.send(data, toPort: LocalUDPLink.arrowPort)
-        // 2. App Groups側も併用
         if let defaults = UserDefaults(suiteName: suiteName) {
             defaults.set(data, forKey: arrowKey)
         }
@@ -220,10 +272,8 @@ enum TrajectoryCalculator {
         enemies: [ObstacleCircle] = [],
         maxBounces: Int = 5
     ) -> [CGPoint] {
-        var cx = min(max(start.x, ballRadiusNorm), 1.0 - ballRadiusNorm)
-        var cy = min(max(start.y * aspectRatio, ballRadiusNorm), aspectRatio - ballRadiusNorm)
         let len = hypot(dirX, dirY)
-        guard len > 1e-5 else { return [CGPoint(x: cx, y: cy / aspectRatio)] }
+        guard len > 1e-5 else { return [start] }
 
         var vx = dirX / len
         var vy = dirY / len
@@ -232,6 +282,41 @@ enum TrajectoryCalculator {
         let maxX = 1.0 - ballRadiusNorm
         let minY = ballRadiusNorm
         let maxY = aspectRatio - ballRadiusNorm
+
+        var cx = start.x
+        var cy = start.y * aspectRatio
+
+        // 始点が壁境界の外側にある場合、進行方向に沿って内側へスライド
+        if cx < minX || cx > maxX || cy < minY || cy > maxY {
+            var tEnter: CGFloat = 0
+            var tExit: CGFloat = .greatestFiniteMagnitude
+            var rayHitsBox = true
+
+            if abs(vx) < 1e-6 {
+                if cx < minX || cx > maxX { rayHitsBox = false }
+            } else {
+                let t1 = (minX - cx) / vx
+                let t2 = (maxX - cx) / vx
+                tEnter = max(tEnter, min(t1, t2))
+                tExit = min(tExit, max(t1, t2))
+            }
+            if abs(vy) < 1e-6 {
+                if cy < minY || cy > maxY { rayHitsBox = false }
+            } else {
+                let t1 = (minY - cy) / vy
+                let t2 = (maxY - cy) / vy
+                tEnter = max(tEnter, min(t1, t2))
+                tExit = min(tExit, max(t1, t2))
+            }
+
+            if rayHitsBox && tEnter > 0 && tEnter < tExit {
+                cx += vx * (tEnter + 1e-4)
+                cy += vy * (tEnter + 1e-4)
+            }
+        }
+
+        cx = min(max(cx, minX), maxX)
+        cy = min(max(cy, minY), maxY)
 
         var points: [CGPoint] = [CGPoint(x: cx, y: cy / aspectRatio)]
 
