@@ -13,7 +13,7 @@ struct BoardCalibration: Codable {
     var right: CGFloat            // 右壁 (0.0 ~ 1.0)
     var bottom: CGFloat           // 下壁 (0.0 ~ 1.0)
     var ballRadiusNorm: CGFloat   // 盤面幅に対するボール半径比率
-    var originOffsetNorm: CGFloat // 自動識別できない時のフォールバック微調整
+    var originOffsetNorm: CGFloat // 暫定推定フォールバック時のみ使用する微調整値
 
     var width: CGFloat { max(0.1, right - left) }
     var height: CGFloat { max(0.1, bottom - top) }
@@ -37,7 +37,7 @@ struct SharedArrowState: Codable {
     var boardAspect: CGFloat   // 実機盤面の正確な縦横比 (盤面高px / 盤面幅px)
     var timestamp: TimeInterval
     var activeSlot: Int        // 0:未特定, 1:1st, 2:2nd, 3:3rd, 4:4th
-    var originSource: Int      // 0:尾端推定, 1:手番キャラ識別, 2:回転軸ピボット確定
+    var lockMode: Int          // 0:暫定推定, 1:キャラ識別ロック, 2:回転軸ピボット完全ロック
     var standbyX: CGFloat      // 待機中に捕捉した手番キャラX (未捕捉時は -1)
     var standbyY: CGFloat      // 待機中に捕捉した手番キャラY (未捕捉時は -1)
 
@@ -50,7 +50,7 @@ struct SharedArrowState: Codable {
         boardAspect: CGFloat,
         timestamp: TimeInterval,
         activeSlot: Int = 0,
-        originSource: Int = 0,
+        lockMode: Int = 0,
         standbyX: CGFloat = -1,
         standbyY: CGFloat = -1
     ) {
@@ -62,7 +62,7 @@ struct SharedArrowState: Codable {
         self.boardAspect = boardAspect
         self.timestamp = timestamp
         self.activeSlot = activeSlot
-        self.originSource = originSource
+        self.lockMode = lockMode
         self.standbyX = standbyX
         self.standbyY = standbyY
     }
@@ -77,7 +77,7 @@ struct SharedArrowState: Codable {
         boardAspect = try c.decode(CGFloat.self, forKey: .boardAspect)
         timestamp = try c.decode(TimeInterval.self, forKey: .timestamp)
         activeSlot = try c.decodeIfPresent(Int.self, forKey: .activeSlot) ?? 0
-        originSource = try c.decodeIfPresent(Int.self, forKey: .originSource) ?? 0
+        lockMode = try c.decodeIfPresent(Int.self, forKey: .lockMode) ?? 0
         standbyX = try c.decodeIfPresent(CGFloat.self, forKey: .standbyX) ?? -1
         standbyY = try c.decodeIfPresent(CGFloat.self, forKey: .standbyY) ?? -1
     }
