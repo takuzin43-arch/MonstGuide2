@@ -23,6 +23,7 @@ class SampleHandler: RPBroadcastSampleHandler {
     private var hudSlotScores: [Float] = [0, 0, 0, 0]
     private var activeSlot: Int = 0 // 0:未特定, 1:1st, 2:2nd, 3:3rd, 4:4th
     private var hudHists: [[Float]] = [[], [], [], []]
+    private var activeSlotHasDuplicate: Bool = false
 
     // 待機中に捕捉した盤面の味方キャラ候補
     private struct TrackedAlly {
@@ -32,18 +33,20 @@ class SampleHandler: RPBroadcastSampleHandler {
         let normY: CGFloat
         let digitScores: [Float]  // [1st, 2nd, 3rd, 4th] の一致度
         let portraitScore: Float  // 4枠相対のアイコン配色スコア (0~1)
-        let auraScore: Float      // 足元明滅オーラ強度 (0~1)
+        let auraScore: Float      // 足元オーラ（発光＋脈動）強度 (0~1)
         let totalScore: Float
     }
 
     private var trackedAllies: [TrackedAlly] = []
     private var standbyOrigin: CGPoint?
+    private var standbyOriginPx: CGPoint?
+    private var standbyStableCount: Int = 0
 
     // 矢印の回転軸（ピボット交点）算出用バッファ
     private struct ArrowLineObs {
-        let nx: Float // 法線X (-dy)
-        let ny: Float // 法線Y (dx)
-        let c: Float  // nx*px + ny*py
+        let nx: Float
+        let ny: Float
+        let c: Float
         let dx: Float
         let dy: Float
     }
@@ -223,7 +226,7 @@ class SampleHandler: RPBroadcastSampleHandler {
             return (0, 0, 0)
         }
 
-        // --- Step 0: 画面下HUDから手番スロット（1st〜4th）と全4枠の配色シグネチャを更新 ---
+        // --- Step 0: HPバー下端を自動検出し、その直下で手番スロット（1st〜4th）を特定 ---
         updateActiveHudSlot(
             width: width, height: height,
             minX: minX, maxY: maxY, boardPxW: boardPxW,
@@ -254,8 +257,7 @@ class SampleHandler: RPBroadcastSampleHandler {
             bgNoise = [UInt8](repeating: 0, count: totalCells)
             gridW = curW
             gridH = curH
-            trackedAllies.removeAll()
-            standbyOrigin = nil
+            clearStandbyAllies()
             resetPivot()
             resetAllTracking()
             return emptyState(aspect: boardAspect)
@@ -278,7 +280,7 @@ class SampleHandler: RPBroadcastSampleHandler {
                            abs(b - Int(bgGrid[idx + 2]))
                 cellDiffs[cell] = diff
 
-                let dynThreshold = max(40, Int(bgNoise[cell]) * 3 + 26)
+                let dynThreshold = max(38, Int(bgNoise[cell]) * 3 + 24)
                 if diff > 42 {
                     totalChanged += 1
                 }
@@ -289,17 +291,17 @@ class SampleHandler: RPBroadcastSampleHandler {
             }
         }
 
+        // 画面遷移・バトル切替時は背景・味方位置を完全リセット
         if Float(totalChanged) / Float(totalCells) > 0.38 {
             bgGrid = curGrid
             bgNoise = [UInt8](repeating: 0, count: totalCells)
-            trackedAllies.removeAll()
-            standbyOrigin = nil
+            clearStandbyAllies()
             resetPivot()
             resetAllTracking()
             return emptyState(aspect: boardAspect)
         }
 
-        // --- Stage 2: 連結クラスタ抽出（上位5候補を検証） ---
+        // --- Stage 2: 連結クラスタ抽出（上位6候補を厳格検証） ---
         var allClusters: [[(Int, Int)]] = []
         if candidateCount >= 14 {
             var visited = [UInt8](repeating: 0, count: totalCells)
@@ -348,7 +350,7 @@ class SampleHandler: RPBroadcastSampleHandler {
         let sortedIndices = allClusters.indices.sorted { allClusters[$0].count > allClusters[$1].count }
         var bestResult: ArrowCandidateResult?
 
-        for primaryIdx in sortedIndices.prefix(5) {
+        for primaryIdx in sortedIndices.prefix(6) {
             let primary = allClusters[primaryIdx]
             if primary.count < 10 { break }
 
@@ -368,21 +370,24 @@ class SampleHandler: RPBroadcastSampleHandler {
             }
         }
 
-        // 矢印未出現時：背景学習＋盤面の味方キャラ（1st〜4th表記・配色・オーラ）を定期スキャン
+        // 矢印未検出時の処理：矢印を引っ張っている最中の一瞬の取りこぼしで背景に吸収しないよう保護
         guard let found = bestResult else {
-            updateBackgroundAndNoise(curGrid: curGrid, cellDiffs: cellDiffs)
-            if now - lastDetectedTime > 0.45 {
-                resetPivot()
-            }
-            if now - lastAllyScanTime >= 0.22 {
-                lastAllyScanTime = now
-                refreshTrackedAllies(
-                    minX: minX, maxX: maxX, minY: minY, maxY: maxY,
-                    boardPxW: boardPxW, boardPxH: boardPxH,
-                    ballRadiusPx: ballRadiusPx,
-                    step: step, curW: curW, curH: curH,
-                    readRGB: readRGB
-                )
+            let likelyAiming = (candidateCount >= 22) || ((now - lastDetectedTime) < 0.35)
+            if !likelyAiming {
+                updateBackgroundAndNoise(curGrid: curGrid, cellDiffs: cellDiffs)
+                if now - lastDetectedTime > 0.50 {
+                    resetPivot()
+                }
+                if now - lastAllyScanTime >= 0.22 {
+                    lastAllyScanTime = now
+                    refreshTrackedAllies(
+                        minX: minX, maxX: maxX, minY: minY, maxY: maxY,
+                        boardPxW: boardPxW, boardPxH: boardPxH,
+                        ballRadiusPx: ballRadiusPx,
+                        step: step, curW: curW, curH: curH,
+                        readRGB: readRGB
+                    )
+                }
             }
             resetAllTracking()
             return emptyState(aspect: boardAspect)
@@ -392,7 +397,7 @@ class SampleHandler: RPBroadcastSampleHandler {
         if accDir == nil {
             if let pDir = pendingDir {
                 let dot = min(1.0, max(-1.0, pDir.x * found.dir.x + pDir.y * found.dir.y))
-                if acos(dot) < 0.14 {
+                if acos(dot) < 0.16 {
                     confirmCount += 1
                 } else {
                     pendingDir = found.dir
@@ -431,8 +436,15 @@ class SampleHandler: RPBroadcastSampleHandler {
             let perp = abs(-rx * found.dy + ry * found.dx)
             let proj = rx * found.dx + ry * found.dy
 
-            // ピボット点が現在の矢印中心線上（誤差0.65R以内）に一致していれば完全ロック採用
-            if perp <= ballRadiusPx * 0.65 &&
+            let pivotMatchesStandby: Bool
+            if let sbPx = standbyOriginPx {
+                pivotMatchesStandby = hypot(Float(pivot.x - sbPx.x), Float(pivot.y - sbPx.y)) <= ballRadiusPx * 1.8
+            } else {
+                pivotMatchesStandby = true
+            }
+
+            if pivotMatchesStandby &&
+               perp <= ballRadiusPx * 0.65 &&
                proj >= found.minTailProj - ballRadiusPx * 2.2 &&
                proj <= found.maxTipProj - ballRadiusPx * 0.15 {
                 let ox = found.linePointX + proj * found.dx
@@ -443,7 +455,6 @@ class SampleHandler: RPBroadcastSampleHandler {
                 )
                 resolvedLockMode = 2
             } else if perp > ballRadiusPx * 2.0 {
-                // 大きく離れた別キャラへ切り替わった場合はピボットをリセット
                 resetPivot()
             }
         }
@@ -510,7 +521,6 @@ class SampleHandler: RPBroadcastSampleHandler {
         let c = nx * linePointX + ny * linePointY
         let obs = ArrowLineObs(nx: nx, ny: ny, c: c, dx: dx, dy: dy)
 
-        // 直前の観測線と3度以上角度が違うときだけサンプルを追加
         if let last = pivotLines.last {
             let dot = min(1.0, max(-1.0, last.dx * dx + last.dy * dy))
             if acos(dot) < 0.052 { return }
@@ -534,18 +544,15 @@ class SampleHandler: RPBroadcastSampleHandler {
 
         let det = a * cMat - b * b
         let trace = a + cMat
-        // 角度の開きが約10度以上あり、交点が安定して求まる条件のみ採用
         guard trace > 1e-4, det > 0.0075 * trace * trace else { return }
 
         let px = (cMat * dVec - b * eVec) / det
         let py = (a * eVec - b * dVec) / det
 
-        // 盤面内チェック
         let margin = ballRadiusPx * 0.5
         guard px >= Float(minX) - margin && px <= Float(maxX) + margin &&
               py >= Float(minY) - margin && py <= Float(maxY) + margin else { return }
 
-        // 全観測線からの距離RMS誤差が小さい（1点を中心に回転している）か検証
         var sqErr: Float = 0
         for l in pivotLines {
             let err = l.nx * px + l.ny * py - l.c
@@ -559,7 +566,6 @@ class SampleHandler: RPBroadcastSampleHandler {
             return
         }
 
-        // 現在の矢印の後端〜本体付近にあることを確認
         let proj = (px - linePointX) * dx + (py - linePointY) * dy
         guard proj >= minTailProj - ballRadiusPx * 2.2 &&
               proj <= maxTipProj - ballRadiusPx * 0.15 else { return }
@@ -582,111 +588,159 @@ class SampleHandler: RPBroadcastSampleHandler {
         lockedPivotPx = nil
     }
 
-    // MARK: - 2. 画面下HUDの手番スロット検出（せり上がり＋白金発光）＆全4枠配色抽出
+    private func clearStandbyAllies() {
+        trackedAllies.removeAll()
+        standbyOrigin = nil
+        standbyOriginPx = nil
+        standbyStableCount = 0
+    }
+
+    // MARK: - 2. HPバー下端自動検出＋せり上がり帯によるHUD手番スロット判定
+
+    private func detectHpBarBottomY(
+        width: Int, height: Int,
+        minX: Int, maxY: Int, boardPxW: CGFloat,
+        readRGB: (Int, Int) -> (Int, Int, Int)
+    ) -> Int {
+        let scanY0 = max(0, maxY + Int(boardPxW * 0.015))
+        let scanY1 = min(height - 2, maxY + Int(boardPxW * 0.115))
+        let scanX0 = max(0, minX + Int(boardPxW * 0.15))
+        let scanX1 = min(width - 2, minX + Int(boardPxW * 0.60))
+        let xStep = max(4, Int(boardPxW) / 90)
+        guard scanY1 > scanY0 + 6, scanX1 > scanX0 + 16 else {
+            return maxY + Int(boardPxW * 0.078)
+        }
+
+        var lastHpFillY = -1
+        var y = scanY0
+        while y <= scanY1 {
+            var greenCnt = 0
+            var totalCnt = 0
+            var x = scanX0
+            while x <= scanX1 {
+                let (r, g, b) = readRGB(x, y)
+                // HPバーの緑（通常）または黄緑・赤（ピンチ時）
+                let isHpGreen = (g >= 145 && (g - b) >= 75 && r <= 220)
+                let isHpLowRed = (r >= 185 && g <= 95 && b <= 90)
+                if isHpGreen || isHpLowRed {
+                    greenCnt += 1
+                }
+                totalCnt += 1
+                x += xStep
+            }
+            if totalCnt > 0 && Float(greenCnt) / Float(totalCnt) >= 0.22 {
+                lastHpFillY = y
+            }
+            y += 2
+        }
+
+        if lastHpFillY > 0 {
+            // HPバー緑部の下にある黒枠（約0.012*boardPxW）を抜けた直下を返す
+            return lastHpFillY + max(4, Int(boardPxW * 0.013))
+        }
+        return maxY + Int(boardPxW * 0.078)
+    }
 
     private func updateActiveHudSlot(
         width: Int, height: Int,
         minX: Int, maxY: Int, boardPxW: CGFloat,
         readRGB: (Int, Int) -> (Int, Int, Int)
     ) {
-        let topLipY0 = maxY + Int(boardPxW * 0.056)
-        let topLipY1 = maxY + Int(boardPxW * 0.104)
-        let botLipY0 = maxY + Int(boardPxW * 0.290)
-        let botLipY1 = maxY + Int(boardPxW * 0.328)
-        guard topLipY0 >= 0, botLipY1 < height else { return }
+        let hpBottomY = detectHpBarBottomY(
+            width: width, height: height,
+            minX: minX, maxY: maxY, boardPxW: boardPxW,
+            readRGB: readRGB
+        )
 
-        var rawScores = [Float](repeating: 0, count: 4)
-        var topLumas = [Float](repeating: 0, count: 4)
-        var topHeights = [Float](repeating: 0, count: 4)
-        var glowFracs = [Float](repeating: 0, count: 4)
+        // HPバー直下の「せり上がり帯」：アクティブ枠の上辺だけが飛び出して光るゾーン（HP数字は絶対に混入しない）
+        let stripY0 = hpBottomY + max(2, Int(boardPxW * 0.004))
+        let stripY1 = hpBottomY + max(8, Int(boardPxW * 0.022))
 
+        // アイコン下辺の白金発光チェック帯
+        let botY0 = hpBottomY + Int(boardPxW * 0.200)
+        let botY1 = hpBottomY + Int(boardPxW * 0.232)
+        guard stripY0 >= 0, botY1 < height else { return }
+
+        var whiteGlows = [Float](repeating: 0, count: 4)
+        var nonHudFracs = [Float](repeating: 0, count: 4)
+        var botGlows = [Float](repeating: 0, count: 4)
         let scanStep = max(2, Int(boardPxW) / 260)
 
         for s in 0..<4 {
-            let xStart = minX + Int(boardPxW * (0.022 + CGFloat(s) * 0.190))
-            let xEnd = minX + Int(boardPxW * (0.204 + CGFloat(s) * 0.190))
+            let xStart = minX + Int(boardPxW * (0.020 + CGFloat(s) * 0.188))
+            let xEnd = minX + Int(boardPxW * (0.202 + CGFloat(s) * 0.188))
             guard xStart >= 0, xEnd < width, xEnd > xStart + 10 else { continue }
 
-            // 上端せり上がりゾーン（左上のOK/SSターン表示を避けて右側65%を計測）
-            let lipX0 = xStart + Int(CGFloat(xEnd - xStart) * 0.34)
+            // 左上のOK/SSターン数字バッジを避けて右側62%のせり上がり帯を計測
+            let lipX0 = xStart + Int(CGFloat(xEnd - xStart) * 0.36)
             let lipX1 = xEnd - 2
-            var lumaSum: Float = 0
-            var topGlowCnt = 0
-            var topCnt = 0
-            var firstBrightYAcc: Float = 0
-            var colCnt = 0
+            var wGlowCnt = 0
+            var nonBgCnt = 0
+            var totalCnt = 0
 
             var x = lipX0
             while x <= lipX1 {
-                var foundEdge = false
-                var y = topLipY0
-                while y <= topLipY1 {
+                var y = stripY0
+                while y <= stripY1 {
                     let (r, g, b) = readRGB(x, y)
-                    let maxV = max(r, max(g, b))
                     let minV = min(r, min(g, b))
-                    let luma = 0.299 * Float(r) + 0.587 * Float(g) + 0.114 * Float(b)
-                    lumaSum += luma
-                    topCnt += 1
-
-                    let isBrightLip = (minV >= 150) || (r >= 225 && g >= 200 && b >= 85) || (maxV >= 235 && luma >= 190)
-                    if isBrightLip {
-                        topGlowCnt += 1
-                        if !foundEdge {
-                            foundEdge = true
-                            let relH = Float(topLipY1 - y) / Float(max(1, topLipY1 - topLipY0))
-                            firstBrightYAcc += relH
-                        }
+                    // 通常のHUD背景（黄色〜オレンジの無地：Bが極端に低い）
+                    let isYellowHudBg = (r >= 170 && g >= 105 && g <= 230 && b <= 95 && (r - b) >= 90)
+                    // アクティブ枠固有の白〜淡金の明るい縁取り発光
+                    if minV >= 155 || (r >= 230 && g >= 215 && b >= 120) {
+                        wGlowCnt += 1
                     }
+                    if !isYellowHudBg {
+                        nonBgCnt += 1
+                    }
+                    totalCnt += 1
                     y += scanStep
                 }
-                colCnt += 1
                 x += scanStep
             }
 
-            // 下辺の白金オーラ発光
-            var borderGlowCnt = 0
-            var borderCnt = 0
-            var bx = xStart
-            while bx <= xEnd {
-                var by = botLipY0
-                while by <= botLipY1 {
+            // 下辺の白金オーラ発光（非アクティブ枠は暗い茶・黒）
+            var bGlowCnt = 0
+            var bTotalCnt = 0
+            var bx = xStart + 4
+            while bx <= xEnd - 4 {
+                var by = botY0
+                while by <= botY1 {
                     let (r, g, b) = readRGB(bx, by)
                     let minV = min(r, min(g, b))
-                    if (r >= 225 && g >= 205 && b >= 95) || minV >= 205 {
-                        borderGlowCnt += 1
+                    if minV >= 165 || (r >= 228 && g >= 210 && b >= 115) {
+                        bGlowCnt += 1
                     }
-                    borderCnt += 1
+                    bTotalCnt += 1
                     by += scanStep
                 }
                 bx += scanStep
             }
 
-            topLumas[s] = topCnt > 0 ? (lumaSum / Float(topCnt)) / 255.0 : 0
-            topHeights[s] = colCnt > 0 ? firstBrightYAcc / Float(colCnt) : 0
-            let tGlow = topCnt > 0 ? Float(topGlowCnt) / Float(topCnt) : 0
-            let bGlow = borderCnt > 0 ? Float(borderGlowCnt) / Float(borderCnt) : 0
-            glowFracs[s] = tGlow * 0.65 + bGlow * 0.35
+            whiteGlows[s] = totalCnt > 0 ? Float(wGlowCnt) / Float(totalCnt) : 0
+            nonHudFracs[s] = totalCnt > 0 ? Float(nonBgCnt) / Float(totalCnt) : 0
+            botGlows[s] = bTotalCnt > 0 ? Float(bGlowCnt) / Float(bTotalCnt) : 0
 
-            // 4枠すべてのキャラ配色ヒストグラムを更新（相対照合用）
-            let px0 = minX + Int(boardPxW * (0.045 + CGFloat(s) * 0.190))
-            let px1 = minX + Int(boardPxW * (0.185 + CGFloat(s) * 0.190))
-            let py0 = maxY + Int(boardPxW * 0.130)
-            let py1 = maxY + Int(boardPxW * 0.280)
+            // 全4枠のキャラ配色ヒストグラムを更新
+            let px0 = xStart + Int(CGFloat(xEnd - xStart) * 0.14)
+            let px1 = xEnd - Int(CGFloat(xEnd - xStart) * 0.14)
+            let py0 = hpBottomY + Int(boardPxW * 0.055)
+            let py1 = hpBottomY + Int(boardPxW * 0.185)
             if px0 >= 0 && px1 < width && py0 >= 0 && py1 < height {
                 hudHists[s] = computeRectColorHistogram(x0: px0, x1: px1, y0: py0, y1: py1, step: max(4, scanStep * 2), readRGB: readRGB)
             }
         }
 
-        let medLuma = topLumas.sorted()[1]
-        let medHeight = topHeights.sorted()[1]
-        let medGlow = glowFracs.sorted()[1]
+        let medWGlow = whiteGlows.sorted()[1]
+        let medNonHud = nonHudFracs.sorted()[1]
+        let medBGlow = botGlows.sorted()[1]
 
         for s in 0..<4 {
-            let dH = max(0, topHeights[s] - medHeight)
-            let dG = max(0, glowFracs[s] - medGlow)
-            let dL = max(0, topLumas[s] - medLuma)
-            rawScores[s] = dH * 2.5 + dG * 3.0 + dL * 1.4
-            hudSlotScores[s] = hudSlotScores[s] * 0.70 + rawScores[s] * 0.30
+            let dW = max(0, whiteGlows[s] - medWGlow)
+            let dN = max(0, nonHudFracs[s] - medNonHud)
+            let dB = max(0, botGlows[s] - medBGlow)
+            let raw = dW * 4.0 + dN * 2.8 + dB * 2.2
+            hudSlotScores[s] = hudSlotScores[s] * 0.65 + raw * 0.35
         }
 
         var bestIdx = 0
@@ -700,20 +754,29 @@ class SampleHandler: RPBroadcastSampleHandler {
             }
         }
 
-        if hudSlotScores[bestIdx] > 0.15 && hudSlotScores[bestIdx] > secondScore * 1.22 {
+        if hudSlotScores[bestIdx] > 0.20 && hudSlotScores[bestIdx] > secondScore * 1.35 {
             let newSlot = bestIdx + 1
             if newSlot != activeSlot {
                 activeSlot = newSlot
-                trackedAllies.removeAll()
-                standbyOrigin = nil
+                clearStandbyAllies()
                 resetPivot()
             }
+            // 同キャラ複数編成（例：1stと3rdが同じキャラ）かどうかを自動判定
+            var dup = false
+            if !hudHists[bestIdx].isEmpty {
+                for s in 0..<4 where s != bestIdx && !hudHists[s].isEmpty {
+                    if cosineSimilarity(hudHists[bestIdx], hudHists[s]) >= 0.87 {
+                        dup = true
+                        break
+                    }
+                }
+            }
+            activeSlotHasDuplicate = dup
         }
     }
 
-    /// 4枠すべてのHUDアイコンと照合し、手番スロットに対する相対一致度(0~1)を返す
     private func relativePortraitScore(patchHist: [Float]) -> Float {
-        guard activeSlot >= 1 && activeSlot <= 4 else { return 0 }
+        guard !activeSlotHasDuplicate, activeSlot >= 1 && activeSlot <= 4 else { return 0 }
         let aIdx = activeSlot - 1
         guard !hudHists[aIdx].isEmpty else { return 0 }
 
@@ -723,11 +786,12 @@ class SampleHandler: RPBroadcastSampleHandler {
             let sim = cosineSimilarity(hudHists[s], patchHist)
             if sim > maxOtherSim { maxOtherSim = sim }
         }
-        let margin = max(-0.25, activeSim - maxOtherSim)
-        return min(1.0, max(0, activeSim * 0.70 + (margin + 0.15) * 1.15))
+        let margin = activeSim - maxOtherSim
+        guard margin > 0.02 else { return 0 }
+        return min(1.0, activeSim * 0.55 + margin * 2.2)
     }
 
-    // MARK: - 3. 盤面の「1st〜4th」表記・4枠相対配色・足元オーラのスキャン
+    // MARK: - 3. 盤面の「1st〜4th」表記・足元白金リング・配色のスキャン
 
     private func refreshTrackedAllies(
         minX: Int, maxX: Int, minY: Int, maxY: Int,
@@ -745,10 +809,23 @@ class SampleHandler: RPBroadcastSampleHandler {
             readRGB: readRGB
         )
         trackedAllies = allies
-        if let top = allies.max(by: { $0.totalScore < $1.totalScore }), top.totalScore >= 0.85 {
-            standbyOrigin = CGPoint(x: top.normX, y: top.normY)
-        } else {
-            standbyOrigin = nil
+
+        if let top = allies.max(by: { $0.totalScore < $1.totalScore }), top.totalScore >= 1.15 {
+            let newPt = CGPoint(x: top.normX, y: top.normY)
+            let newPx = CGPoint(x: CGFloat(top.cx), y: CGFloat(top.cy))
+            if let prev = standbyOriginPx,
+               hypot(Float(prev.x - newPx.x), Float(prev.y - newPx.y)) <= ballRadiusPx * 0.9 {
+                standbyStableCount = min(standbyStableCount + 1, 10)
+                let k: CGFloat = 0.35
+                standbyOrigin = CGPoint(x: standbyOrigin!.x * (1 - k) + newPt.x * k,
+                                        y: standbyOrigin!.y * (1 - k) + newPt.y * k)
+                standbyOriginPx = CGPoint(x: prev.x * (1 - k) + newPx.x * k,
+                                          y: prev.y * (1 - k) + newPx.y * k)
+            } else {
+                standbyStableCount = 1
+                standbyOrigin = newPt
+                standbyOriginPx = newPx
+            }
         }
     }
 
@@ -780,7 +857,7 @@ class SampleHandler: RPBroadcastSampleHandler {
             for gx in 0..<gw {
                 let px = x0 + gx * bStep
                 let (r, g, b) = readRGB(px, py)
-                guard r >= 120 && (r - g) >= 40 && (r - b) >= 35 else { continue }
+                guard r >= 125 && (r - g) >= 45 && (r - b) >= 40 else { continue }
 
                 var hasWhiteEdge = false
                 let dirs: [(Int, Int)] = [(-outlineOff, 0), (outlineOff, 0), (0, -outlineOff), (0, outlineOff)]
@@ -791,7 +868,7 @@ class SampleHandler: RPBroadcastSampleHandler {
                         let (nr, ng, nb) = readRGB(nx, ny)
                         let nMax = max(nr, max(ng, nb))
                         let nMin = min(nr, min(ng, nb))
-                        if nMin >= 155 && (nMax - nMin) <= 85 {
+                        if nMin >= 165 && (nMax - nMin) <= 75 {
                             hasWhiteEdge = true
                             break
                         }
@@ -822,10 +899,10 @@ class SampleHandler: RPBroadcastSampleHandler {
         queue.reserveCapacity(256)
         var results: [TrackedAlly] = []
 
-        let minW = Float(boardPxW) * 0.048
-        let maxW = Float(boardPxW) * 0.165
-        let minH = Float(boardPxW) * 0.018
-        let maxH = Float(boardPxW) * 0.068
+        let minW = Float(boardPxW) * 0.056
+        let maxW = Float(boardPxW) * 0.160
+        let minH = Float(boardPxW) * 0.020
+        let maxH = Float(boardPxW) * 0.062
 
         for gy in 0..<gh {
             for gx in 0..<gw {
@@ -837,7 +914,7 @@ class SampleHandler: RPBroadcastSampleHandler {
                 visited[start] = 1
                 var head = 0
                 var cMinX = gx, cMaxX = gx, cMinY = gy, cMaxY = gy
-                var redPixels = 0
+                var redXs: [Int] = []
 
                 while head < queue.count {
                     let (cx, cy) = queue[head]
@@ -846,7 +923,7 @@ class SampleHandler: RPBroadcastSampleHandler {
                     if cx > cMaxX { cMaxX = cx }
                     if cy < cMinY { cMinY = cy }
                     if cy > cMaxY { cMaxY = cy }
-                    if mask[cy * gw + cx] == 1 { redPixels += 1 }
+                    if mask[cy * gw + cx] == 1 { redXs.append(cx) }
 
                     for dy in -1...1 {
                         let ny = cy + dy
@@ -864,7 +941,7 @@ class SampleHandler: RPBroadcastSampleHandler {
                     }
                 }
 
-                guard redPixels >= 6 else { continue }
+                guard redXs.count >= 8 else { continue }
 
                 let bx0 = x0 + cMinX * bStep
                 let bx1 = x0 + cMaxX * bStep
@@ -875,7 +952,15 @@ class SampleHandler: RPBroadcastSampleHandler {
                 guard bw >= minW && bw <= maxW && bh >= minH && bh <= maxH else { continue }
 
                 let aspect = bw / max(1.0, bh)
-                guard aspect >= 1.15 && aspect <= 3.60 else { continue }
+                guard aspect >= 1.45 && aspect <= 3.30 else { continue }
+
+                // 敵の単発「1」を除外：左半分（数字）と右半分（st/nd/rd/th）の両方に赤文字が存在する必須条件
+                let midGX = (cMinX + cMaxX) / 2
+                var leftRed = 0, rightRed = 0
+                for rx in redXs {
+                    if rx <= midGX { leftRed += 1 } else { rightRed += 1 }
+                }
+                guard leftRed >= 3 && rightRed >= 3 else { continue }
 
                 let badgeMidX = Float(bx0 + bx1) * 0.5
                 let badgeMidY = Float(by0 + by1) * 0.5
@@ -895,14 +980,16 @@ class SampleHandler: RPBroadcastSampleHandler {
                 )
                 let pScore = relativePortraitScore(patchHist: patchHist)
 
-                let aura = computeAuraNoiseScore(
+                let aura = computeActiveRingScore(
                     cx: charCenterX, cy: charCenterY, radius: ballRadiusPx,
-                    boardMinX: boardMinX, boardMinY: boardMinY,
-                    step: step, curW: curW, curH: curH
+                    boardMinX: boardMinX, boardMaxX: boardMaxX,
+                    boardMinY: boardMinY, boardMaxY: boardMaxY,
+                    step: step, curW: curW, curH: curH,
+                    readRGB: readRGB
                 )
 
                 let slotMatch: Float = (activeSlot >= 1 && activeSlot <= 4) ? digitScores[activeSlot - 1] : 0.25
-                let total = slotMatch * 2.2 + pScore * 2.0 + aura * 1.0
+                let total = slotMatch * 3.0 + aura * 2.0 + pScore * 1.4
 
                 let normX = min(max((CGFloat(charCenterX) - CGFloat(boardMinX)) / boardPxW, 0.01), 0.99)
                 let normY = min(max((CGFloat(charCenterY) - CGFloat(boardMinY)) / boardPxH, 0.01), 0.99)
@@ -929,7 +1016,7 @@ class SampleHandler: RPBroadcastSampleHandler {
         guard bw >= 12, bh >= 6 else { return [0.25, 0.25, 0.25, 0.25] }
 
         let dx0 = bx0
-        let dx1 = bx0 + Int(Float(bw) * 0.45)
+        let dx1 = bx0 + Int(Float(bw) * 0.44)
 
         var rMinX = dx1, rMaxX = dx0, rMinY = by1, rMaxY = by0
         var found = false
@@ -972,47 +1059,77 @@ class SampleHandler: RPBroadcastSampleHandler {
             }
             var s = match / 80.0
             if d == 0 {
-                s += (digitAspect < 0.52) ? 0.18 : -0.10
+                s += (digitAspect < 0.54) ? 0.22 : -0.12
             } else {
-                s += (digitAspect >= 0.50) ? 0.06 : -0.12
+                s += (digitAspect >= 0.52) ? 0.06 : -0.14
             }
             scores[d] = min(max(s, 0), 1.0)
         }
         return scores
     }
 
-    private func computeAuraNoiseScore(
+    /// 手番キャラ固有の「足元の白金発光リング＋脈動アニメーション」を計測
+    private func computeActiveRingScore(
         cx: Float, cy: Float, radius: Float,
-        boardMinX: Int, boardMinY: Int,
-        step: Int, curW: Int, curH: Int
+        boardMinX: Int, boardMaxX: Int,
+        boardMinY: Int, boardMaxY: Int,
+        step: Int, curW: Int, curH: Int,
+        readRGB: (Int, Int) -> (Int, Int, Int)
     ) -> Float {
-        guard !bgNoise.isEmpty else { return 0 }
-        let rIn = radius * 0.75
-        let rOut = radius * 1.35
-        let gCx = (cx - Float(boardMinX)) / Float(step)
-        let gCy = (cy - Float(boardMinY)) / Float(step)
-        let gR = Int(ceil(rOut / Float(step)))
-
-        var sum: Float = 0
-        var cnt = 0
-        for dy in -gR...gR {
-            let gy = Int(gCy) + dy
-            if gy < 0 || gy >= curH { continue }
-            for dx in -gR...gR {
-                let gx = Int(gCx) + dx
-                if gx < 0 || gx >= curW { continue }
-                let dist = hypot(Float(dx * step), Float(dy * step))
-                if dist >= rIn && dist <= rOut {
-                    sum += Float(bgNoise[gy * curW + gx])
-                    cnt += 1
+        // 1. 直接の白金発光リング（24方向サンプリング）
+        var glowHits = 0
+        var glowSamples = 0
+        let sampleRadii: [Float] = [radius * 1.05, radius * 1.25]
+        for rRing in sampleRadii {
+            for k in 0..<24 {
+                let ang = Float(k) * (.pi * 2.0 / 24.0)
+                let px = Int(cx + cos(ang) * rRing)
+                let py = Int(cy + sin(ang) * rRing)
+                if px >= boardMinX && px < boardMaxX && py >= boardMinY && py < boardMaxY {
+                    let (r, g, b) = readRGB(px, py)
+                    let minV = min(r, min(g, b))
+                    // 手番キャラ足元の白〜淡金リング（紫オーラや暗い床と分離）
+                    let isGoldWhiteGlow = (minV >= 165) || (r >= 215 && g >= 195 && b >= 115 && (r - b) <= 125)
+                    if isGoldWhiteGlow { glowHits += 1 }
+                    glowSamples += 1
                 }
             }
         }
-        guard cnt > 0 else { return 0 }
-        return min(1.0, (sum / Float(cnt)) / 24.0)
+        let directGlow = glowSamples > 0 ? min(1.0, (Float(glowHits) / Float(glowSamples)) / 0.45) : 0
+
+        // 2. 脈動アニメーション（bgNoise）
+        var pulse: Float = 0
+        if !bgNoise.isEmpty {
+            let rIn = radius * 0.80
+            let rOut = radius * 1.38
+            let gCx = (cx - Float(boardMinX)) / Float(step)
+            let gCy = (cy - Float(boardMinY)) / Float(step)
+            let gR = Int(ceil(rOut / Float(step)))
+
+            var sum: Float = 0
+            var cnt = 0
+            for dy in -gR...gR {
+                let gy = Int(gCy) + dy
+                if gy < 0 || gy >= curH { continue }
+                for dx in -gR...gR {
+                    let gx = Int(gCx) + dx
+                    if gx < 0 || gx >= curW { continue }
+                    let dist = hypot(Float(dx * step), Float(dy * step))
+                    if dist >= rIn && dist <= rOut {
+                        sum += Float(bgNoise[gy * curW + gx])
+                        cnt += 1
+                    }
+                }
+            }
+            if cnt > 0 {
+                pulse = min(1.0, (sum / Float(cnt)) / 24.0)
+            }
+        }
+
+        return min(1.0, directGlow * 0.65 + pulse * 0.45)
     }
 
-    // MARK: - 4. 矢印検出＋手番キャラ中心への始点ロック
+    // MARK: - 4. 矢印検出＋手番キャラ基準の角度・始点ロック
 
     private func evaluateCandidate(
         primaryIdx: Int,
@@ -1088,7 +1205,7 @@ class SampleHandler: RPBroadcastSampleHandler {
         let roiMaxX = min(maxX - 1, minX + cMaxGX * step + pad)
         let roiMinY = max(minY, minY + cMinGY * step - pad)
         let roiMaxY = min(maxY - 1, minY + cMaxGY * step + pad)
-        let corridorLimit = max(42.0, Float(boardPxW * 0.115))
+        let corridorLimit = max(44.0, Float(boardPxW * 0.125))
 
         var xs: [Float] = []
         var ys: [Float] = []
@@ -1114,7 +1231,7 @@ class SampleHandler: RPBroadcastSampleHandler {
                 let diff = abs(r - Int(bgGrid[bgIdx])) +
                            abs(g - Int(bgGrid[bgIdx + 1])) +
                            abs(b - Int(bgGrid[bgIdx + 2]))
-                if diff > 30, let sample = sampleArrowColor(r: Float(r), g: Float(g), b: Float(b), strict: false) {
+                if diff > 28, let sample = sampleArrowColor(r: Float(r), g: Float(g), b: Float(b), strict: false) {
                     xs.append(Float(x))
                     ys.append(Float(y))
                     hs.append(sample.hueProg)
@@ -1125,7 +1242,7 @@ class SampleHandler: RPBroadcastSampleHandler {
             }
         }
 
-        guard xs.count >= 140 else { return nil }
+        guard xs.count >= 130 else { return nil }
 
         let nPts = Float(xs.count)
         var meanX: Float = 0, meanY: Float = 0
@@ -1145,7 +1262,7 @@ class SampleHandler: RPBroadcastSampleHandler {
         let disc = sqrt(max(0, trace * trace * 0.25 - det))
         let lambda1 = trace * 0.5 + disc
         let lambda2 = max(1e-3, trace * 0.5 - disc)
-        guard lambda1 / lambda2 >= 3.0 else { return nil }
+        guard lambda1 / lambda2 >= 2.8 else { return nil }
 
         let initAngle = 0.5 * atan2(2 * sxy, sxx - syy)
         var dx = cos(initAngle)
@@ -1158,41 +1275,59 @@ class SampleHandler: RPBroadcastSampleHandler {
         let sortedW = initData.slices.map { $0.w }.sorted()
         let medW = sortedW[sortedW.count / 2]
         let p90W = sortedW[min(sortedW.count - 1, Int(Float(sortedW.count) * 0.90))]
-        guard medW >= 4.0, p90W <= Float(boardPxW * 0.23) else { return nil }
+        guard medW >= 4.0, p90W <= Float(boardPxW * 0.26) else { return nil }
 
-        // 反射(赤系) / 貫通(青系) に応じた向き判定
-        let isReflectRedArrow = (redCount > blueCount)
-        let lowCut = initData.minU + uLen * 0.35
-        let highCut = initData.maxU - uLen * 0.35
+        // 1. まず手番キャラ（standbyOriginPx）がこの矢印の直線付近にあるか確認し、向き判定に優先使用
+        var anchoredToStandby = false
+        var shouldFlip = false
+        var hasClearColorGradient = false
 
-        var lowHueSum: Float = 0, highHueSum: Float = 0
-        var lowSatSum: Float = 0, highSatSum: Float = 0
-        var lowCnt = 0, highCnt = 0
+        if let sbPx = standbyOriginPx {
+            let sbx = Float(sbPx.x)
+            let sby = Float(sbPx.y)
+            let rx = meanX - sbx
+            let ry = meanY - sby
+            let perpToSb = abs(-rx * dy + ry * dx)
+            let projFromSb = rx * dx + ry * dy
 
-        for s in initData.slices {
-            if s.u <= lowCut {
-                lowHueSum += s.meanH; lowSatSum += s.meanSat; lowCnt += 1
-            } else if s.u >= highCut {
-                highHueSum += s.meanH; highSatSum += s.meanSat; highCnt += 1
+            if perpToSb <= ballRadiusPx * 1.9 && abs(projFromSb) >= ballRadiusPx * 0.45 {
+                anchoredToStandby = true
+                // 矢印の重心は必ず手番キャラより進行方向側にある
+                shouldFlip = (projFromSb < 0)
             }
         }
 
-        var hasClearColorGradient = false
-        let shouldFlip: Bool
-        if lowCnt >= 2 && highCnt >= 2 {
-            let lowH = lowHueSum / Float(lowCnt)
-            let highH = highHueSum / Float(highCnt)
-            let lowSat = lowSatSum / Float(lowCnt)
-            let highSat = highSatSum / Float(highCnt)
+        if !anchoredToStandby {
+            // 手番キャラ未ロック時のみ色グラデーション・彩度で向きを判定
+            let isReflectRedArrow = (redCount > blueCount)
+            let lowCut = initData.minU + uLen * 0.35
+            let highCut = initData.maxU - uLen * 0.35
 
-            if abs(highH - lowH) >= 10.0 {
-                hasClearColorGradient = true
-                shouldFlip = isReflectRedArrow ? (highH > lowH) : (lowH > highH)
-            } else {
-                shouldFlip = (lowSat > highSat)
+            var lowHueSum: Float = 0, highHueSum: Float = 0
+            var lowSatSum: Float = 0, highSatSum: Float = 0
+            var lowCnt = 0, highCnt = 0
+
+            for s in initData.slices {
+                if s.u <= lowCut {
+                    lowHueSum += s.meanH; lowSatSum += s.meanSat; lowCnt += 1
+                } else if s.u >= highCut {
+                    highHueSum += s.meanH; highSatSum += s.meanSat; highCnt += 1
+                }
             }
-        } else {
-            shouldFlip = false
+
+            if lowCnt >= 2 && highCnt >= 2 {
+                let lowH = lowHueSum / Float(lowCnt)
+                let highH = highHueSum / Float(highCnt)
+                let lowSat = lowSatSum / Float(lowCnt)
+                let highSat = highSatSum / Float(highCnt)
+
+                if abs(highH - lowH) >= 10.0 {
+                    hasClearColorGradient = true
+                    shouldFlip = isReflectRedArrow ? (highH > lowH) : (lowH > highH)
+                } else {
+                    shouldFlip = (lowSat > highSat)
+                }
+            }
         }
 
         if shouldFlip {
@@ -1204,59 +1339,50 @@ class SampleHandler: RPBroadcastSampleHandler {
             ? buildSlices(xs: xs, ys: ys, hs: hs, sats: sats, meanX: meanX, meanY: meanY, dx: dx, dy: dy)
             : initData
 
-        let edgeSlices = finalData.slices.filter {
-            $0.u >= finalData.minU + uLen * 0.08 && $0.u <= finalData.maxU - uLen * 0.08
+        // 2. 矢じり（羽）の張り出しを除外した「シャフト本体」の断面中点だけで対称Huber-IRLSフィット
+        //    （片側の羽が敵に隠れても30°傾く問題を完全に防止）
+        let allCoreSlices = finalData.slices.filter {
+            $0.u >= finalData.minU + uLen * 0.06 && $0.u <= finalData.maxU - uLen * 0.06
         }
-        guard edgeSlices.count >= 5 else { return nil }
+        guard allCoreSlices.count >= 5 else { return nil }
 
-        let us = edgeSlices.map { $0.u }
-        let mids = edgeSlices.map { ($0.vMin + $0.vMax) * 0.5 }
+        let coreMedW = allCoreSlices.map { $0.w }.sorted()[allCoreSlices.count / 2]
+        let shaftSlices = allCoreSlices.filter { $0.w <= coreMedW * 1.32 && $0.w >= coreMedW * 0.45 }
+        let fitSlices = shaftSlices.count >= 5 ? shaftSlices : allCoreSlices
+
+        let us = fitSlices.map { $0.u }
+        let mids = fitSlices.map { ($0.vMin + $0.vMax) * 0.5 }
         guard let midFit = fitSymmetricIRLS(us: us, vs: mids) else { return nil }
 
         var sqErrSum: Float = 0
-        for i in 0..<edgeSlices.count {
+        for i in 0..<fitSlices.count {
             let pred = midFit.slope * (us[i] - midFit.meanU) + midFit.intercept
             let e = mids[i] - pred
             sqErrSum += e * e
         }
-        let rmsErr = sqrt(sqErrSum / Float(edgeSlices.count))
-        guard rmsErr <= max(7.0, Float(boardPxW * 0.022)) else { return nil }
+        let rmsErr = sqrt(sqErrSum / Float(fitSlices.count))
+        guard rmsErr <= max(9.0, Float(boardPxW * 0.028)) else { return nil }
 
-        let avgFill = edgeSlices.reduce(0) { $0 + $1.fill } / Float(edgeSlices.count)
-        guard avgFill >= 0.36 else { return nil }
+        let avgFill = fitSlices.reduce(0) { $0 + $1.fill } / Float(fitSlices.count)
+        guard avgFill >= 0.34 else { return nil }
 
         var refinedDx = dx
         var refinedDy = dy
         var linePointX = meanX
         var linePointY = meanY
 
-        let rightFit = fitEdgeIRLS(us: us, vs: edgeSlices.map { $0.vMax }, inwardIsPositive: false)
-        let leftFit = fitEdgeIRLS(us: us, vs: edgeSlices.map { $0.vMin }, inwardIsPositive: true)
+        let newX = dx - midFit.slope * dy
+        let newY = dy + midFit.slope * dx
+        let nLen = max(1e-5, hypot(newX, newY))
+        refinedDx = newX / nLen
+        refinedDy = newY / nLen
+        linePointX = meanX + midFit.meanU * dx - midFit.intercept * dy
+        linePointY = meanY + midFit.meanU * dy + midFit.intercept * dx
 
-        if let l = leftFit, let r = rightFit,
-           abs(l.slope) < 0.40, abs(r.slope) < 0.40 {
-            let slope = 0.5 * (l.slope + r.slope)
-            let intercept = 0.5 * (l.intercept + r.intercept)
-            let newX = dx - slope * dy
-            let newY = dy + slope * dx
-            let nLen = max(1e-5, hypot(newX, newY))
-            refinedDx = newX / nLen
-            refinedDy = newY / nLen
-            linePointX = meanX + l.meanU * dx - intercept * dy
-            linePointY = meanY + l.meanU * dy + intercept * dx
-        } else {
-            let newX = dx - midFit.slope * dy
-            let newY = dy + midFit.slope * dx
-            let nLen = max(1e-5, hypot(newX, newY))
-            refinedDx = newX / nLen
-            refinedDy = newY / nLen
-            linePointX = meanX + midFit.meanU * dx - midFit.intercept * dy
-            linePointY = meanY + midFit.meanU * dy + midFit.intercept * dx
-        }
-
+        // 3. 矢印の後端(minTailProj)と先端(maxTipProj)を算出
         var minTailProj: Float = .greatestFiniteMagnitude
         var maxTipProj: Float = -.greatestFiniteMagnitude
-        let tailPerpLimit = max(20.0, Float(boardPxW * 0.080))
+        let tailPerpLimit = max(22.0, Float(boardPxW * 0.090))
         for i in 0..<xs.count {
             let rx = xs[i] - linePointX
             let ry = ys[i] - linePointY
@@ -1270,7 +1396,7 @@ class SampleHandler: RPBroadcastSampleHandler {
         if minTailProj == .greatestFiniteMagnitude { minTailProj = finalData.minU }
         if maxTipProj == -.greatestFiniteMagnitude { maxTipProj = finalData.maxU }
 
-        // 手番キャラ（表記・4枠相対配色・オーラ・記憶座標）と矢印中心線を照合して始点ロック
+        // 4. 手番キャラ（1st〜4th）との始点ロック
         let resolved = resolveActiveCharacterOrigin(
             linePointX: linePointX, linePointY: linePointY,
             dx: refinedDx, dy: refinedDy,
@@ -1283,12 +1409,61 @@ class SampleHandler: RPBroadcastSampleHandler {
             readRGB: readRGB
         )
 
+        // 5. 手番キャラがロックできている場合、敵による片側遮蔽で角度が傾かないよう
+        //    「手番キャラ中心 → 矢印遠方ピクセル（先端側）」の極角で角度を検証・補正する
+        if resolved.lockMode == 1 {
+            let ox = resolved.originX
+            let oy = resolved.originY
+            let freeAng = atan2(refinedDy, refinedDx)
+            var angleOffsets: [(offset: Float, weight: Float)] = []
+            angleOffsets.reserveCapacity(xs.count / 2)
+
+            let minDistForAngle = ballRadiusPx * 1.15
+            for i in 0..<xs.count {
+                let rx = xs[i] - ox
+                let ry = ys[i] - oy
+                let dist = hypot(rx, ry)
+                if dist < minDistForAngle { continue }
+                var dAng = atan2(ry, rx) - freeAng
+                while dAng > .pi { dAng -= 2 * .pi }
+                while dAng < -.pi { dAng += 2 * .pi }
+                if abs(dAng) <= 0.45 { // ±25°以内の矢印本体のみ
+                    // 先端に近いほど横幅による角度誤差が小さいため距離の2乗で重み付け
+                    angleOffsets.append((offset: dAng, weight: dist * dist))
+                }
+            }
+
+            if angleOffsets.count >= 40 {
+                angleOffsets.sort { $0.offset < $1.offset }
+                let totalW = angleOffsets.reduce(0) { $0 + $1.weight }
+                var accW: Float = 0
+                var medOffset: Float = 0
+                for item in angleOffsets {
+                    accW += item.weight
+                    if accW >= totalW * 0.5 {
+                        medOffset = item.offset
+                        break
+                    }
+                }
+                // 敵遮蔽等で自由フィットが2°以上ズレていたら手番キャラ基準の極角へ寄せる
+                let rayAng = freeAng + medOffset
+                let blend: Float = abs(medOffset) > 0.035 ? 0.85 : 0.35
+                let finalAng = freeAng + medOffset * blend
+                refinedDx = cos(finalAng)
+                refinedDy = sin(finalAng)
+                linePointX = ox
+                linePointY = oy
+                _ = rayAng
+            }
+        }
+
         let normX = (CGFloat(resolved.originX) - CGFloat(minX)) / boardPxW
         let normY = (CGFloat(resolved.originY) - CGFloat(minY)) / boardPxH
 
-        let gradientBonus: Float = hasClearColorGradient ? 1.8 : 1.0
-        let lockBonus: Float = (resolved.lockMode > 0) ? 1.35 : 1.0
-        let score = (uLen * avgFill * gradientBonus * lockBonus) / (1.0 + rmsErr)
+        let gradientBonus: Float = hasClearColorGradient ? 1.5 : 1.0
+        let standbyBonus: Float = anchoredToStandby ? 2.6 : 0.55
+        let lockBonus: Float = (resolved.lockMode > 0) ? 1.45 : 1.0
+        let score = (uLen * avgFill * gradientBonus * standbyBonus * lockBonus) / (1.0 + rmsErr)
 
         return ArrowCandidateResult(
             origin: CGPoint(x: normX, y: normY),
@@ -1316,6 +1491,24 @@ class SampleHandler: RPBroadcastSampleHandler {
         readRGB: (Int, Int) -> (Int, Int, Int)
     ) -> (originX: Float, originY: Float, lockMode: Int) {
 
+        // 1. 待機中に安定捕捉できている手番キャラ（standbyOriginPx）が矢印中心線上にあれば最優先ロック
+        if let sbPx = standbyOriginPx, standbyStableCount >= 1 {
+            let sbx = Float(sbPx.x)
+            let sby = Float(sbPx.y)
+            let rx = sbx - linePointX
+            let ry = sby - linePointY
+            let perp = abs(-rx * dy + ry * dx)
+            let proj = rx * dx + ry * dy
+
+            if perp <= ballRadiusPx * 1.65 &&
+               proj >= minTailProj - ballRadiusPx * 2.4 &&
+               proj <= maxTipProj - ballRadiusPx * 0.25 {
+                // 手番キャラの実際の中心座標をそのまま始点としてロック（矢印尾端ズレを完全排除）
+                return (sbx, sby, 1)
+            }
+        }
+
+        // 2. 待機捕捉済み全味方＋矢印後端付近のライブ表記スキャンから最有力候補を照合
         var candidates = trackedAllies
 
         let tailX = linePointX + minTailProj * dx
@@ -1335,9 +1528,9 @@ class SampleHandler: RPBroadcastSampleHandler {
         var bestAlly: TrackedAlly?
         var bestAllyScore: Float = 0
 
-        let maxPerp = ballRadiusPx * 1.45
-        let minProjAllowed = minTailProj - ballRadiusPx * 2.0
-        let maxProjAllowed = min(maxTipProj - ballRadiusPx * 0.30, minTailProj + ballRadiusPx * 3.8)
+        let maxPerp = ballRadiusPx * 1.50
+        let minProjAllowed = minTailProj - ballRadiusPx * 2.2
+        let maxProjAllowed = min(maxTipProj - ballRadiusPx * 0.30, minTailProj + ballRadiusPx * 4.0)
 
         for cand in candidates {
             let rx = cand.cx - linePointX
@@ -1348,11 +1541,11 @@ class SampleHandler: RPBroadcastSampleHandler {
             guard perp <= maxPerp, proj >= minProjAllowed, proj <= maxProjAllowed else { continue }
 
             let lineScore = max(0, 1.0 - perp / maxPerp) * 3.0
-            let expectedProj = minTailProj + ballRadiusPx * 0.95
-            let rearScore = max(0, 1.0 - abs(proj - expectedProj) / (ballRadiusPx * 2.8)) * 2.3
-            let digitScore: Float = (activeSlot >= 1 && activeSlot <= 4) ? (cand.digitScores[activeSlot - 1] * 2.7) : 0.6
-            let portraitScore = cand.portraitScore * 2.4
-            let auraScore = cand.auraScore * 1.3
+            let expectedProj = minTailProj + ballRadiusPx * 1.05
+            let rearScore = max(0, 1.0 - abs(proj - expectedProj) / (ballRadiusPx * 2.8)) * 2.2
+            let digitScore: Float = (activeSlot >= 1 && activeSlot <= 4) ? (cand.digitScores[activeSlot - 1] * 3.2) : 0.6
+            let portraitScore = cand.portraitScore * 1.8
+            let auraScore = cand.auraScore * 2.0
 
             let total = lineScore + rearScore + digitScore + portraitScore + auraScore
             if total > bestAllyScore {
@@ -1361,18 +1554,15 @@ class SampleHandler: RPBroadcastSampleHandler {
             }
         }
 
-        if let ally = bestAlly, bestAllyScore >= 3.3 {
-            let projOnLine = (ally.cx - linePointX) * dx + (ally.cy - linePointY) * dy
-            let ox = linePointX + projOnLine * dx
-            let oy = linePointY + projOnLine * dy
-            return (ox, oy, 1)
+        if let ally = bestAlly, bestAllyScore >= 3.8 {
+            return (ally.cx, ally.cy, 1)
         }
 
-        // 表記が敵や味方に隠れている場合：矢印中心線に沿って手番HUDアイコン配色の一致ピークを1Dスキャン
-        if activeSlot >= 1 && activeSlot <= 4 && !hudHists[activeSlot - 1].isEmpty {
-            var bestS: Float = minTailProj + ballRadiusPx * 0.95
+        // 3. 表記が隠れている場合（かつ同キャラ重複なし）：矢印後端の1D配色スキャン
+        if !activeSlotHasDuplicate, activeSlot >= 1 && activeSlot <= 4 && !hudHists[activeSlot - 1].isEmpty {
+            var bestS: Float = minTailProj + ballRadiusPx * 1.05
             var bestSim: Float = 0
-            var s = minTailProj - ballRadiusPx * 0.4
+            var s = minTailProj - ballRadiusPx * 0.3
             let sEnd = min(maxTipProj - ballRadiusPx * 0.4, minTailProj + ballRadiusPx * 2.6)
             let sweepStep = max(4.0, ballRadiusPx * 0.18)
 
@@ -1387,12 +1577,14 @@ class SampleHandler: RPBroadcastSampleHandler {
                         readRGB: readRGB
                     )
                     let sim = relativePortraitScore(patchHist: h)
-                    let aura = computeAuraNoiseScore(
+                    let aura = computeActiveRingScore(
                         cx: Float(px), cy: Float(py), radius: ballRadiusPx,
-                        boardMinX: minX, boardMinY: minY,
-                        step: step, curW: curW, curH: curH
+                        boardMinX: minX, boardMaxX: maxX,
+                        boardMinY: minY, boardMaxY: maxY,
+                        step: step, curW: curW, curH: curH,
+                        readRGB: readRGB
                     )
-                    let comb = sim + aura * 0.25
+                    let comb = sim + aura * 0.35
                     if comb > bestSim {
                         bestSim = comb
                         bestS = s
@@ -1401,13 +1593,13 @@ class SampleHandler: RPBroadcastSampleHandler {
                 s += sweepStep
             }
 
-            if bestSim >= 0.72 {
+            if bestSim >= 0.78 {
                 return (linePointX + bestS * dx, linePointY + bestS * dy, 1)
             }
         }
 
-        // フォールバック：矢印尾端＋ボール半径＋手動微調整
-        let fallbackProj = minTailProj + ballRadiusPx * 0.95 + Float(cal.originOffsetNorm * boardPxW)
+        // 4. フォールバック：矢印尾端＋ボール半径＋手動微調整
+        let fallbackProj = minTailProj + ballRadiusPx * 1.05 + Float(cal.originOffsetNorm * boardPxW)
         return (linePointX + fallbackProj * dx, linePointY + fallbackProj * dy, 0)
     }
 
@@ -1566,45 +1758,6 @@ class SampleHandler: RPBroadcastSampleHandler {
         return (minU, maxU, slices)
     }
 
-    private func fitEdgeIRLS(us: [Float], vs: [Float], inwardIsPositive: Bool) -> (slope: Float, intercept: Float, meanU: Float)? {
-        let n = us.count
-        guard n >= 5 else { return nil }
-        let meanU = us.reduce(0, +) / Float(n)
-        var weights = [Float](repeating: 1.0, count: n)
-        var slope: Float = 0
-        var intercept: Float = 0
-
-        for _ in 0..<6 {
-            var sw: Float = 0, swu: Float = 0, swv: Float = 0, swuu: Float = 0, swuv: Float = 0
-            for i in 0..<n {
-                let w = weights[i]
-                let du = us[i] - meanU
-                let v = vs[i]
-                sw += w; swu += w * du; swv += w * v
-                swuu += w * du * du; swuv += w * du * v
-            }
-            let denom = sw * swuu - swu * swu
-            guard abs(denom) > 1e-5 else { return nil }
-            slope = (sw * swuv - swu * swv) / denom
-            intercept = (swv - slope * swu) / sw
-
-            let delta: Float = 1.2
-            for i in 0..<n {
-                let pred = slope * (us[i] - meanU) + intercept
-                let resid = vs[i] - pred
-                let isInward = inwardIsPositive ? (resid > delta) : (resid < -delta)
-                if isInward {
-                    weights[i] = 0.20 * delta / abs(resid)
-                } else if abs(resid) > delta {
-                    weights[i] = delta / abs(resid)
-                } else {
-                    weights[i] = 1.0
-                }
-            }
-        }
-        return (slope, intercept, meanU)
-    }
-
     private func fitSymmetricIRLS(us: [Float], vs: [Float]) -> (slope: Float, intercept: Float, meanU: Float)? {
         let n = us.count
         guard n >= 4 else { return nil }
@@ -1613,7 +1766,7 @@ class SampleHandler: RPBroadcastSampleHandler {
         var slope: Float = 0
         var intercept: Float = 0
 
-        for _ in 0..<4 {
+        for _ in 0..<5 {
             var sw: Float = 0, swu: Float = 0, swv: Float = 0, swuu: Float = 0, swuv: Float = 0
             for i in 0..<n {
                 let w = weights[i]
