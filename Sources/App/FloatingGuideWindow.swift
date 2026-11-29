@@ -77,7 +77,6 @@ final class PiPGuideController: NSObject,
                 self.rxCount += 1
                 self.lastRxTime = Date().timeIntervalSince1970
 
-                // 初回および約1秒ごとに校正値を拡張機能へ同期
                 if self.rxCount == 1 || self.rxCount % 15 == 0 {
                     if let calData = try? JSONEncoder().encode(AppGroupStore.loadCalibration()) {
                         LocalUDPLink.send(calData, toPort: LocalUDPLink.calibrationPort)
@@ -87,7 +86,6 @@ final class PiPGuideController: NSObject,
             }
         }
 
-        // PiP遷移直後や無操作時に画面が黒くならないよう0.25秒ごとに最新フレームを維持
         let timer = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in
             guard let self = self else { return }
             self.renderFrame(arrow: self.latestArrow)
@@ -133,7 +131,6 @@ final class PiPGuideController: NSObject,
 
     func renderFrame(arrow: SharedArrowState?) {
         var pixelBuffer: CVPixelBuffer?
-        // IOSurface属性が必須（これがないとPiP小窓が真っ黒になる）
         let attrs: [String: Any] = [
             kCVPixelBufferCGImageCompatibilityKey as String: true,
             kCVPixelBufferCGBitmapContextCompatibilityKey as String: true,
@@ -167,11 +164,9 @@ final class PiPGuideController: NSObject,
             ctx.translateBy(x: 0, y: renderSize.height)
             ctx.scaleBy(x: 1, y: -1)
 
-            // 背景
-            ctx.setFillColor(UIColor(red: 0.08, green: 0.11, blue: 0.16, alpha: 1).cgColor)
+            ctx.setFillColor(UIColor(red: 0.08, green: 0.09, blue: 0.13, alpha: 1).cgColor)
             ctx.fill(CGRect(origin: .zero, size: renderSize))
 
-            // 実機と一致する縦横比の盤面枠
             let availRect = CGRect(x: 14, y: 44, width: renderSize.width - 28, height: renderSize.height - 58)
             let boardFrame: CGRect
             if availRect.height / availRect.width > targetAspect {
@@ -195,14 +190,15 @@ final class PiPGuideController: NSObject,
             }
             ctx.strokePath()
 
-            // 壁枠
-            ctx.setStrokeColor(UIColor(red: 0.0, green: 0.92, blue: 0.55, alpha: 0.95).cgColor)
+            // 壁枠（矢印色と被らない薄紫白）
+            ctx.setStrokeColor(UIColor(red: 0.78, green: 0.76, blue: 1.0, alpha: 0.90).cgColor)
             ctx.setLineWidth(2.5)
             ctx.stroke(boardFrame)
 
+            // 矢印色（青系185~245° / 暖色系342~58°）と完全に分離した安全色を使用
             let modeColor = (shotType == .reflect)
-                ? UIColor(red: 1.0, green: 0.38, blue: 0.20, alpha: 1)
-                : UIColor(red: 0.0, green: 0.85, blue: 1.0, alpha: 1)
+                ? UIColor(red: 1.0, green: 0.28, blue: 0.82, alpha: 1) // 反射：マゼンタピンク (Hue 315°)
+                : UIColor(red: 0.25, green: 1.0, blue: 0.45, alpha: 1) // 貫通：ライムグリーン (Hue 136°)
 
             var headerText = (shotType == .reflect) ? "● 反射" : "● 貫通"
             if let a = arrow, a.detected && isReceiving {
@@ -224,7 +220,6 @@ final class PiPGuideController: NSObject,
             )
             UIGraphicsPopContext()
 
-            // 軌道計算・描画
             if let a = arrow, a.detected && isReceiving {
                 let pathPoints = TrajectoryCalculator.calculate(
                     start: CGPoint(x: a.originX, y: a.originY),
