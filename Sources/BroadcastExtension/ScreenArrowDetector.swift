@@ -7,18 +7,44 @@ import QuartzCore
 class SampleHandler: RPBroadcastSampleHandler {
 
     private var lastAnalyzedTime: CFTimeInterval = 0
-    private var lastCalReloadTime: CFTimeInterval = 0
+    private var lastSentTime: CFTimeInterval = 0
+    private let calLock = NSLock()
     private var calibration: BoardCalibration = AppGroupStore.loadCalibration()
+    private let calReceiver = LocalUDPReceiver()
 
-    // 背景差分用の超軽量RGBグリッド
     private var bgGrid: [UInt8] = []
     private var gridW = 0
     private var gridH = 0
 
-    // 静止狙い時のマルチフレーム平均化用
     private var accOrigin: CGPoint?
     private var accDir: CGPoint?
     private var stableFrames: Int = 0
+
+    override func broadcastStarted(withSetupInfo setupInfo: [String: NSObject]?) {
+        setCalibration(AppGroupStore.loadCalibration())
+        calReceiver.start(port: LocalUDPLink.calibrationPort) { [weak self] data in
+            if let cal = try? JSONDecoder().decode(BoardCalibration.self, from: data) {
+                self?.setCalibration(cal)
+            }
+        }
+    }
+
+    override func broadcastFinished() {
+        calReceiver.stop()
+    }
+
+    private func setCalibration(_ cal: BoardCalibration) {
+        calLock.lock()
+        calibration = cal
+        calLock.unlock()
+    }
+
+    private func currentCalibration() -> BoardCalibration {
+        calLock.lock()
+        let cal = calibration
+        calLock.unlock()
+        return cal
+    }
 
     override func processSampleBuffer(_ sampleBuffer: CMSampleBuffer, with sampleBufferType: RPSampleBufferType) {
         guard sampleBufferType == .video else { return }
@@ -27,28 +53,29 @@ class SampleHandler: RPBroadcastSampleHandler {
         guard now - lastAnalyzedTime >= 0.055 else { return } // 約18fps
         lastAnalyzedTime = now
 
-        if now - lastCalReloadTime >= 1.0 {
-            lastCalReloadTime = now
-            calibration = AppGroupStore.loadCalibration()
-        }
-
         guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
         let state = detectArrowPrecision(from: pixelBuffer)
-        AppGroupStore.saveArrow(state)
+
+        // 矢印検出時は即時送信、待機中も0.2秒ごとに生存信号（受信中カウント）を送信
+        if state.detected || (now - lastSentTime >= 0.20) {
+            lastSentTime = now
+            AppGroupStore.saveArrow(state)
+        }
     }
 
     private func detectArrowPrecision(from pixelBuffer: CVPixelBuffer) -> SharedArrowState {
         CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
         defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
 
+        let cal = currentCalibration()
         let width = CVPixelBufferGetWidth(pixelBuffer)
         let height = CVPixelBufferGetHeight(pixelBuffer)
         let pixelFormat = CVPixelBufferGetPixelFormatType(pixelBuffer)
 
-        let minX = max(0, Int(CGFloat(width) * calibration.left))
-        let maxX = min(width - 2, Int(CGFloat(width) * calibration.right))
-        let minY = max(0, Int(CGFloat(height) * calibration.top))
-        let maxY = min(height - 2, Int(CGFloat(height) * calibration.bottom))
+        let minX = max(0, Int(CGFloat(width) * cal.left))
+        let maxX = min(width - 2, Int(CGFloat(width) * cal.right))
+        let minY = max(0, Int(CGFloat(height) * cal.top))
+        let maxY = min(height - 2, Int(CGFloat(height) * cal.bottom))
         guard maxX > minX + 20, maxY > minY + 20 else { return emptyState(aspect: 1.35) }
 
         let boardPxW = CGFloat(maxX - minX)
@@ -113,7 +140,7 @@ class SampleHandler: RPBroadcastSampleHandler {
         var arrowMask = [UInt8](repeating: 0, count: totalCells)
         var totalChanged = 0
         var candidateCount = 0
-        let diffThreshold = 52
+        let diffThreshold = 42
 
         for gy in 0..<curH {
             for gx in 0..<curW {
@@ -135,15 +162,13 @@ class SampleHandler: RPBroadcastSampleHandler {
             }
         }
 
-        // 画面全体が大きく切り替わったら背景基準を即時リセット
         if Float(totalChanged) / Float(totalCells) > 0.35 {
             bgGrid = curGrid
             resetAccumulator()
             return emptyState(aspect: boardAspect)
         }
 
-        // 矢印未出現時は背景基準を緩やかに更新
-        guard candidateCount >= 22 else {
+        guard candidateCount >= 16 else {
             for i in 0..<bgGrid.count {
                 bgGrid[i] = UInt8((Int(bgGrid[i]) * 4 + Int(curGrid[i])) / 5)
             }
@@ -151,7 +176,7 @@ class SampleHandler: RPBroadcastSampleHandler {
             return emptyState(aspect: boardAspect)
         }
 
-        // --- 最大連結クラスタのみ抽出（離れた場所のノイズ・エフェクトを完全除外） ---
+        // --- 最大連結クラスタのみ抽出 ---
         var visited = [UInt8](repeating: 0, count: totalCells)
         var bestCluster: [(Int, Int)] = []
         var queue = [(Int, Int)]()
@@ -195,12 +220,11 @@ class SampleHandler: RPBroadcastSampleHandler {
             }
         }
 
-        guard bestCluster.count >= 20 else {
+        guard bestCluster.count >= 14 else {
             resetAccumulator()
             return emptyState(aspect: boardAspect)
         }
 
-        // クラスタからフル解像度スキャン用のROI矩形を決定
         var cMinGX = curW, cMaxGX = 0, cMinGY = curH, cMaxGY = 0
         for (gx, gy) in bestCluster {
             if gx < cMinGX { cMinGX = gx }
@@ -230,19 +254,19 @@ class SampleHandler: RPBroadcastSampleHandler {
                 let diff = abs(r - Int(bgGrid[bgIdx])) +
                            abs(g - Int(bgGrid[bgIdx + 1])) +
                            abs(b - Int(bgGrid[bgIdx + 2]))
-                if diff > 45 && isArrowRGB(r: Float(r), g: Float(g), b: Float(b)) {
+                if diff > 38 && isArrowRGB(r: Float(r), g: Float(g), b: Float(b)) {
                     xs.append(Float(x))
                     ys.append(Float(y))
                 }
             }
         }
 
-        guard xs.count >= 180 else {
+        guard xs.count >= 120 else {
             resetAccumulator()
             return emptyState(aspect: boardAspect)
         }
 
-        // --- Stage 3: 初期PCAで仮の軸と前後方向を決定 ---
+        // --- Stage 3: 初期PCA ---
         let nPts = Float(xs.count)
         var meanX: Float = 0, meanY: Float = 0
         for i in 0..<xs.count { meanX += xs[i]; meanY += ys[i] }
@@ -261,7 +285,7 @@ class SampleHandler: RPBroadcastSampleHandler {
         let disc = sqrt(max(0, trace * trace * 0.25 - det))
         let lambda1 = trace * 0.5 + disc
         let lambda2 = max(1e-3, trace * 0.5 - disc)
-        guard lambda1 / lambda2 >= 2.6 else {
+        guard lambda1 / lambda2 >= 2.4 else {
             return emptyState(aspect: boardAspect)
         }
 
@@ -269,7 +293,6 @@ class SampleHandler: RPBroadcastSampleHandler {
         var dx = cos(initAngle)
         var dy = sin(initAngle)
 
-        // 仮の射影範囲を求め、両端の幅比較で先端（矢じり）側を特定
         var minU: Float = .greatestFiniteMagnitude
         var maxU: Float = -.greatestFiniteMagnitude
         for i in 0..<xs.count {
@@ -279,7 +302,7 @@ class SampleHandler: RPBroadcastSampleHandler {
         }
 
         let uLen = maxU - minU
-        guard uLen >= 24 else { return emptyState(aspect: boardAspect) }
+        guard uLen >= 22 else { return emptyState(aspect: boardAspect) }
 
         let lowCut = minU + uLen * 0.28
         let highCut = maxU - uLen * 0.28
@@ -305,7 +328,7 @@ class SampleHandler: RPBroadcastSampleHandler {
             maxU = -oldMin
         }
 
-        // --- Stage 4: シャフト断面中点の抽出 ＋ Huber-IRLSによるサブピクセル中心線フィット ---
+        // --- Stage 4: シャフト断面中点＋Huber-IRLS ---
         let shaftStart = minU + uLen * 0.12
         let shaftEnd = minU + uLen * 0.68
         let sliceWidth: Float = 2.0
@@ -347,7 +370,6 @@ class SampleHandler: RPBroadcastSampleHandler {
             let sortedW = rawSlices.map { $0.w }.sorted()
             shaftMedW = sortedW[sortedW.count / 2]
 
-            // 異常に太い・細い断面（敵やエフェクトの重なり）を除外
             let cleanSlices = rawSlices.filter { $0.w >= shaftMedW * 0.55 && $0.w <= shaftMedW * 1.45 }
             let slices = cleanSlices.count >= 6 ? cleanSlices : rawSlices
             let n = slices.count
@@ -357,7 +379,6 @@ class SampleHandler: RPBroadcastSampleHandler {
             var slope: Float = 0
             var intercept: Float = 0
 
-            // Huber-IRLS（4反復）で外れ値に強い高精度な中心線を算出
             for _ in 0..<4 {
                 var sw: Float = 0, swu: Float = 0, swv: Float = 0, swuu: Float = 0, swuv: Float = 0
                 for i in 0..<n {
@@ -390,7 +411,6 @@ class SampleHandler: RPBroadcastSampleHandler {
             linePointY = meanY + meanU * dy + intercept * dx
         }
 
-        // 中心線付近のピクセルから正確な矢印根元（tail）を算出
         var minTailProj: Float = .greatestFiniteMagnitude
         let perpLimit = max(8.0, shaftMedW * 0.85)
         for i in 0..<xs.count {
@@ -404,8 +424,7 @@ class SampleHandler: RPBroadcastSampleHandler {
         }
         if minTailProj == .greatestFiniteMagnitude { minTailProj = minU }
 
-        // 校正済みオフセット（根元からボール中心までの補正距離）を適用
-        let offsetPx = Float(calibration.originOffsetNorm * boardPxW)
+        let offsetPx = Float(cal.originOffsetNorm * boardPxW)
         let originPxX = linePointX + (minTailProj + offsetPx) * refinedDx
         let originPxY = linePointY + (minTailProj + offsetPx) * refinedDy
 
@@ -414,7 +433,7 @@ class SampleHandler: RPBroadcastSampleHandler {
         let rawOrigin = CGPoint(x: rawNormX, y: rawNormY)
         let rawDir = CGPoint(x: CGFloat(refinedDx), y: CGFloat(refinedDy))
 
-        // --- Stage 5: 静止狙い時のマルチフレーム平均化（動かした時は即追従） ---
+        // --- Stage 5: 静止時マルチフレーム平均化 ---
         let outOrigin: CGPoint
         let outDir: CGPoint
         if let prevO = accOrigin, let prevD = accDir {
@@ -479,10 +498,10 @@ class SampleHandler: RPBroadcastSampleHandler {
     private func isArrowRGB(r: Float, g: Float, b: Float) -> Bool {
         let maxV = max(r, max(g, b))
         let minV = min(r, min(g, b))
-        guard maxV > 210 else { return false }
+        guard maxV > 195 else { return false }
         let delta = maxV - minV
         let sat = maxV > 0 ? (delta / maxV) : 0
-        guard sat > 0.74 else { return false }
+        guard sat > 0.68 else { return false }
 
         var hue: Float = 0
         if delta > 0 {
@@ -491,6 +510,6 @@ class SampleHandler: RPBroadcastSampleHandler {
             else { hue = 60 * ((r - g) / delta + 4) }
             if hue < 0 { hue += 360 }
         }
-        return (hue >= 175 && hue <= 215) || (hue <= 65 || hue >= 345)
+        return (hue >= 170 && hue <= 225) || (hue <= 72 || hue >= 340)
     }
 }
