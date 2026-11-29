@@ -59,6 +59,7 @@ targets:
     info:
       path: Sources/BroadcastExtension/Info.plist
       properties:
+        CFBundleDisplayName: MonstGuide
         NSExtension:
           NSExtensionPointIdentifier: com.apple.broadcast-services-upload
           NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).SampleHandler
