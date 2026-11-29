@@ -13,7 +13,7 @@ struct BoardCalibration: Codable {
     var right: CGFloat            // 右壁 (0.0 ~ 1.0)
     var bottom: CGFloat           // 下壁 (0.0 ~ 1.0)
     var ballRadiusNorm: CGFloat   // 盤面幅に対するボール半径比率
-    var originOffsetNorm: CGFloat // 暫定推定フォールバック時のみ使用する微調整値
+    var originOffsetNorm: CGFloat // 未使用（互換維持用）
 
     var width: CGFloat { max(0.1, right - left) }
     var height: CGFloat { max(0.1, bottom - top) }
@@ -36,66 +36,12 @@ struct SharedArrowState: Codable {
     var dirY: CGFloat          // 実ピクセル空間の単位方向ベクトルY
     var boardAspect: CGFloat   // 実機盤面の正確な縦横比 (盤面高px / 盤面幅px)
     var timestamp: TimeInterval
-    var activeSlot: Int        // 0:未特定, 1:1st, 2:2nd, 3:3rd, 4:4th
-    var lockMode: Int          // 0:暫定推定, 1:キャラ識別ロック, 2:回転軸ピボット完全ロック
-    var standbyX: CGFloat      // 待機中に捕捉した手番キャラX (未捕捉時は -1)
-    var standbyY: CGFloat      // 待機中に捕捉した手番キャラY (未捕捉時は -1)
-
-    init(
-        detected: Bool,
-        originX: CGFloat,
-        originY: CGFloat,
-        dirX: CGFloat,
-        dirY: CGFloat,
-        boardAspect: CGFloat,
-        timestamp: TimeInterval,
-        activeSlot: Int = 0,
-        lockMode: Int = 0,
-        standbyX: CGFloat = -1,
-        standbyY: CGFloat = -1
-    ) {
-        self.detected = detected
-        self.originX = originX
-        self.originY = originY
-        self.dirX = dirX
-        self.dirY = dirY
-        self.boardAspect = boardAspect
-        self.timestamp = timestamp
-        self.activeSlot = activeSlot
-        self.lockMode = lockMode
-        self.standbyX = standbyX
-        self.standbyY = standbyY
-    }
-
-    init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        detected = try c.decode(Bool.self, forKey: .detected)
-        originX = try c.decode(CGFloat.self, forKey: .originX)
-        originY = try c.decode(CGFloat.self, forKey: .originY)
-        dirX = try c.decode(CGFloat.self, forKey: .dirX)
-        dirY = try c.decode(CGFloat.self, forKey: .dirY)
-        boardAspect = try c.decode(CGFloat.self, forKey: .boardAspect)
-        timestamp = try c.decode(TimeInterval.self, forKey: .timestamp)
-        activeSlot = try c.decodeIfPresent(Int.self, forKey: .activeSlot) ?? 0
-        lockMode = try c.decodeIfPresent(Int.self, forKey: .lockMode) ?? 0
-        standbyX = try c.decodeIfPresent(CGFloat.self, forKey: .standbyX) ?? -1
-        standbyY = try c.decodeIfPresent(CGFloat.self, forKey: .standbyY) ?? -1
-    }
-
-    static func slotText(_ slot: Int) -> String {
-        switch slot {
-        case 1: return "1st"
-        case 2: return "2nd"
-        case 3: return "3rd"
-        case 4: return "4th"
-        default: return ""
-        }
-    }
 }
 
 enum LocalUDPLink {
     static let arrowPort: UInt16 = 49281
     static let calibrationPort: UInt16 = 49282
+    static let shotTypePort: UInt16 = 49283
 
     static func send(_ data: Data, toPort port: UInt16) {
         let fd = Darwin.socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
@@ -212,6 +158,7 @@ enum AppGroupStore {
 
     static let arrowKey = "latest_arrow_state"
     static let calibrationKey = "board_calibration_v1"
+    static let shotTypeKey = "current_shot_type_v1"
     static let notifyName = "com.example.monstguide.arrowUpdated" as CFString
 
     static func saveArrow(_ state: SharedArrowState) {
@@ -252,6 +199,25 @@ enum AppGroupStore {
             return cal
         }
         return .defaultValue
+    }
+
+    static func saveShotType(_ shotType: ShotType) {
+        UserDefaults.standard.set(shotType.rawValue, forKey: shotTypeKey)
+        UserDefaults(suiteName: suiteName)?.set(shotType.rawValue, forKey: shotTypeKey)
+        LocalUDPLink.send(Data([UInt8(shotType.rawValue)]), toPort: LocalUDPLink.shotTypePort)
+    }
+
+    static func loadShotType() -> ShotType {
+        if let defaults = UserDefaults(suiteName: suiteName),
+           defaults.object(forKey: shotTypeKey) != nil,
+           let st = ShotType(rawValue: defaults.integer(forKey: shotTypeKey)) {
+            return st
+        }
+        if UserDefaults.standard.object(forKey: shotTypeKey) != nil,
+           let st = ShotType(rawValue: UserDefaults.standard.integer(forKey: shotTypeKey)) {
+            return st
+        }
+        return .reflect
     }
 }
 
