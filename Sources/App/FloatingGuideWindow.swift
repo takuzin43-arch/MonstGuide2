@@ -13,15 +13,25 @@ final class PiPGuideController: NSObject,
     private(set) var shotType: ShotType = .reflect
     private let renderSize = CGSize(width: 340, height: 480)
 
+    private let udpReceiver = LocalUDPReceiver()
+    private var heartbeatTimer: Timer?
+    private var latestArrow: SharedArrowState?
+    private var rxCount: Int = 0
+    private var lastRxTime: TimeInterval = 0
+
     override init() {
         super.init()
         configureAudioSession()
+        setupTimebase()
         setupPiP()
         registerDarwinNotification()
+        startUDPAndHeartbeat()
         renderFrame(arrow: nil)
     }
 
     deinit {
+        heartbeatTimer?.invalidate()
+        udpReceiver.stop()
         let center = CFNotificationCenterGetDarwinNotifyCenter()
         let observer = UnsafeRawPointer(Unmanaged.passUnretained(self).toOpaque())
         CFNotificationCenterRemoveEveryObserver(center, observer)
@@ -32,6 +42,19 @@ final class PiPGuideController: NSObject,
         let session = AVAudioSession.sharedInstance()
         try? session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
         try? session.setActive(true)
+    }
+
+    private func setupTimebase() {
+        var timebase: CMTimebase?
+        if CMTimebaseCreateWithSourceClock(
+            allocator: kCFAllocatorDefault,
+            sourceClock: CMClockGetHostTimeClock(),
+            timebaseOut: &timebase
+        ) == noErr, let tb = timebase {
+            CMTimebaseSetTime(tb, time: CMClockGetTime(CMClockGetHostTimeClock()))
+            CMTimebaseSetRate(tb, rate: 1.0)
+            displayLayer.controlTimebase = tb
+        }
     }
 
     private func setupPiP() {
@@ -45,15 +68,44 @@ final class PiPGuideController: NSObject,
         pipController?.canStartPictureInPictureAutomaticallyFromInline = true
     }
 
+    private func startUDPAndHeartbeat() {
+        udpReceiver.start(port: LocalUDPLink.arrowPort) { [weak self] data in
+            guard let state = try? JSONDecoder().decode(SharedArrowState.self, from: data) else { return }
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.latestArrow = state
+                self.rxCount += 1
+                self.lastRxTime = Date().timeIntervalSince1970
+
+                // 初回および約1秒ごとに校正値を拡張機能へ同期
+                if self.rxCount == 1 || self.rxCount % 15 == 0 {
+                    if let calData = try? JSONEncoder().encode(AppGroupStore.loadCalibration()) {
+                        LocalUDPLink.send(calData, toPort: LocalUDPLink.calibrationPort)
+                    }
+                }
+                self.renderFrame(arrow: state)
+            }
+        }
+
+        // PiP遷移直後や無操作時に画面が黒くならないよう0.25秒ごとに最新フレームを維持
+        let timer = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in
+            guard let self = self else { return }
+            self.renderFrame(arrow: self.latestArrow)
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        self.heartbeatTimer = timer
+    }
+
     func startPiP() {
         guard let pip = pipController, !pip.isPictureInPictureActive else { return }
-        renderFrame(arrow: AppGroupStore.loadArrow())
+        SilentAudioKeepAlive.shared.start()
+        renderFrame(arrow: latestArrow ?? AppGroupStore.loadArrow())
         pip.startPictureInPicture()
     }
 
     func toggleShotType() {
         shotType = (shotType == .reflect) ? .pierce : .reflect
-        renderFrame(arrow: AppGroupStore.loadArrow())
+        renderFrame(arrow: latestArrow ?? AppGroupStore.loadArrow())
     }
 
     private func registerDarwinNotification() {
@@ -66,7 +118,11 @@ final class PiPGuideController: NSObject,
                 guard let observer = observer else { return }
                 let controller = Unmanaged<PiPGuideController>.fromOpaque(observer).takeUnretainedValue()
                 DispatchQueue.main.async {
-                    controller.renderFrame(arrow: AppGroupStore.loadArrow())
+                    if let state = AppGroupStore.loadArrow() {
+                        controller.latestArrow = state
+                        controller.lastRxTime = Date().timeIntervalSince1970
+                        controller.renderFrame(arrow: state)
+                    }
                 }
             },
             AppGroupStore.notifyName,
@@ -75,12 +131,13 @@ final class PiPGuideController: NSObject,
         )
     }
 
-    /// 実機と同一アスペクト比で盤面と反射軌道を描画
     func renderFrame(arrow: SharedArrowState?) {
         var pixelBuffer: CVPixelBuffer?
+        // IOSurface属性が必須（これがないとPiP小窓が真っ黒になる）
         let attrs: [String: Any] = [
             kCVPixelBufferCGImageCompatibilityKey as String: true,
-            kCVPixelBufferCGBitmapContextCompatibilityKey as String: true
+            kCVPixelBufferCGBitmapContextCompatibilityKey as String: true,
+            kCVPixelBufferIOSurfacePropertiesKey as String: [String: Any]()
         ]
         CVPixelBufferCreate(
             kCFAllocatorDefault,
@@ -95,6 +152,7 @@ final class PiPGuideController: NSObject,
         let cal = AppGroupStore.loadCalibration()
         let fallbackAspect = (cal.height * UIScreen.main.bounds.height) / max(1, cal.width * UIScreen.main.bounds.width)
         let targetAspect = max(0.5, min(2.5, (arrow?.boardAspect ?? 0) > 0.1 ? arrow!.boardAspect : fallbackAspect))
+        let isReceiving = (Date().timeIntervalSince1970 - lastRxTime) < 2.5
 
         CVPixelBufferLockBaseAddress(buffer, [])
         if let ctx = CGContext(
@@ -110,11 +168,11 @@ final class PiPGuideController: NSObject,
             ctx.scaleBy(x: 1, y: -1)
 
             // 背景
-            ctx.setFillColor(UIColor(red: 0.07, green: 0.09, blue: 0.13, alpha: 1).cgColor)
+            ctx.setFillColor(UIColor(red: 0.08, green: 0.11, blue: 0.16, alpha: 1).cgColor)
             ctx.fill(CGRect(origin: .zero, size: renderSize))
 
-            // 実機と完全に一致する縦横比の盤面枠を配置
-            let availRect = CGRect(x: 14, y: 42, width: renderSize.width - 28, height: renderSize.height - 56)
+            // 実機と一致する縦横比の盤面枠
+            let availRect = CGRect(x: 14, y: 44, width: renderSize.width - 28, height: renderSize.height - 58)
             let boardFrame: CGRect
             if availRect.height / availRect.width > targetAspect {
                 let h = availRect.width * targetAspect
@@ -125,7 +183,7 @@ final class PiPGuideController: NSObject,
             }
 
             // 基準グリッド（1/4間隔）
-            ctx.setStrokeColor(UIColor(white: 1.0, alpha: 0.08).cgColor)
+            ctx.setStrokeColor(UIColor(white: 1.0, alpha: 0.10).cgColor)
             ctx.setLineWidth(1)
             for i in 1...3 {
                 let gx = boardFrame.minX + boardFrame.width * CGFloat(i) / 4.0
@@ -138,20 +196,22 @@ final class PiPGuideController: NSObject,
             ctx.strokePath()
 
             // 壁枠
-            ctx.setStrokeColor(UIColor(red: 0.0, green: 0.9, blue: 0.55, alpha: 0.9).cgColor)
-            ctx.setLineWidth(2)
+            ctx.setStrokeColor(UIColor(red: 0.0, green: 0.92, blue: 0.55, alpha: 0.95).cgColor)
+            ctx.setLineWidth(2.5)
             ctx.stroke(boardFrame)
 
             let modeColor = (shotType == .reflect)
-                ? UIColor(red: 1.0, green: 0.35, blue: 0.18, alpha: 1)
-                : UIColor(red: 0.0, green: 0.82, blue: 1.0, alpha: 1)
+                ? UIColor(red: 1.0, green: 0.38, blue: 0.20, alpha: 1)
+                : UIColor(red: 0.0, green: 0.85, blue: 1.0, alpha: 1)
 
             var headerText = (shotType == .reflect) ? "● 反射" : "● 貫通"
-            if let a = arrow, a.detected {
+            if let a = arrow, a.detected && isReceiving {
                 let deg = atan2(-a.dirY, a.dirX) * 180.0 / .pi
                 headerText += String(format: "  %.1f°", deg)
+            } else if isReceiving {
+                headerText += "  受信中(\(rxCount))"
             } else {
-                headerText += "  (矢印待機中)"
+                headerText += "  録画待機中"
             }
 
             UIGraphicsPushContext(ctx)
@@ -165,7 +225,7 @@ final class PiPGuideController: NSObject,
             UIGraphicsPopContext()
 
             // 軌道計算・描画
-            if let a = arrow, a.detected {
+            if let a = arrow, a.detected && isReceiving {
                 let pathPoints = TrajectoryCalculator.calculate(
                     start: CGPoint(x: a.originX, y: a.originY),
                     dirX: a.dirX,
@@ -177,7 +237,7 @@ final class PiPGuideController: NSObject,
 
                 if pathPoints.count >= 2 {
                     ctx.setStrokeColor(modeColor.cgColor)
-                    ctx.setLineWidth(3.0)
+                    ctx.setLineWidth(3.2)
                     ctx.setLineDash(phase: 0, lengths: [9, 6])
 
                     for (i, pt) in pathPoints.enumerated() {
@@ -188,7 +248,6 @@ final class PiPGuideController: NSObject,
                     }
                     ctx.strokePath()
 
-                    // 実寸比率のボール円（始点と各壁反射点）
                     let ballR = cal.ballRadiusNorm * boardFrame.width
                     ctx.setLineDash(phase: 0, lengths: [])
                     for (i, pt) in pathPoints.enumerated() {
@@ -226,7 +285,7 @@ final class PiPGuideController: NSObject,
         guard let desc = formatDesc else { return }
 
         var timing = CMSampleTimingInfo(
-            duration: .invalid,
+            duration: CMTime(value: 1, timescale: 30),
             presentationTimeStamp: CMClockGetTime(CMClockGetHostTimeClock()),
             decodeTimeStamp: .invalid
         )
@@ -250,7 +309,7 @@ final class PiPGuideController: NSObject,
             )
         }
 
-        if displayLayer.status == .failed {
+        if displayLayer.status == .failed || displayLayer.requiresFlushToResumeDecoding {
             displayLayer.flush()
         }
         displayLayer.enqueue(sb)
@@ -258,8 +317,13 @@ final class PiPGuideController: NSObject,
 
     // MARK: - AVPictureInPictureControllerDelegate
 
-    func pictureInPictureControllerDidStartPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
+    func pictureInPictureControllerWillStartPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
         SilentAudioKeepAlive.shared.start()
+        renderFrame(arrow: latestArrow)
+    }
+
+    func pictureInPictureControllerDidStartPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
+        renderFrame(arrow: latestArrow)
     }
 
     func pictureInPictureControllerDidStopPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
@@ -278,9 +342,12 @@ final class PiPGuideController: NSObject,
         false
     }
 
-    func pictureInPictureController(_ controller: AVPictureInPictureController, didTransitionToRenderSize newRenderSize: CMVideoDimensions) {}
+    func pictureInPictureController(_ controller: AVPictureInPictureController, didTransitionToRenderSize newRenderSize: CMVideoDimensions) {
+        DispatchQueue.main.async { [weak self] in
+            self?.renderFrame(arrow: self?.latestArrow)
+        }
+    }
 
-    /// PiP小窓の「15秒進む／戻る」ボタンで反射⇔貫通を切替
     func pictureInPictureController(
         _ controller: AVPictureInPictureController,
         skipByInterval skipInterval: CMTime,
