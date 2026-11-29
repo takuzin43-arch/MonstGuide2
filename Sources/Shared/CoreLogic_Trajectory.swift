@@ -1,5 +1,6 @@
 import Foundation
 import CoreGraphics
+import Darwin
 
 enum ShotType: Int, Codable {
     case reflect = 0 // 反射
@@ -37,8 +38,106 @@ struct SharedArrowState: Codable {
     var timestamp: TimeInterval
 }
 
+/// SideStore環境でApp Groupsが制限されても確実に動作する端末内ローカル通信
+enum LocalUDPLink {
+    static let arrowPort: UInt16 = 49281
+    static let calibrationPort: UInt16 = 49282
+
+    static func send(_ data: Data, toPort port: UInt16) {
+        let fd = Darwin.socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
+        guard fd >= 0 else { return }
+        defer { Darwin.close(fd) }
+
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = port.bigEndian
+        addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+
+        data.withUnsafeBytes { rawBuf in
+            guard let base = rawBuf.baseAddress else { return }
+            withUnsafePointer(to: &addr) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+                    _ = Darwin.sendto(fd, base, rawBuf.count, 0, sockPtr, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+        }
+    }
+}
+
+final class LocalUDPReceiver {
+    private var fd: Int32 = -1
+    private var source: DispatchSourceRead?
+    private let queue = DispatchQueue(label: "com.example.monstguide.udp", qos: .userInteractive)
+
+    func start(port: UInt16, onData: @escaping (Data) -> Void) {
+        stop()
+        let sock = Darwin.socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
+        guard sock >= 0 else { return }
+
+        var reuse: Int32 = 1
+        setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, &reuse, socklen_t(MemoryLayout<Int32>.size))
+        setsockopt(sock, SOL_SOCKET, SO_REUSEPORT, &reuse, socklen_t(MemoryLayout<Int32>.size))
+
+        let flags = fcntl(sock, F_GETFL, 0)
+        if flags >= 0 {
+            _ = fcntl(sock, F_SETFL, flags | O_NONBLOCK)
+        }
+
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = port.bigEndian
+        addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+
+        let bindResult = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+                Darwin.bind(sock, sockPtr, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard bindResult == 0 else {
+            Darwin.close(sock)
+            return
+        }
+
+        self.fd = sock
+        let src = DispatchSource.makeReadSource(fileDescriptor: sock, queue: queue)
+        src.setEventHandler { [weak self] in
+            guard let self = self, self.fd >= 0 else { return }
+            var buffer = [UInt8](repeating: 0, count: 4096)
+            while true {
+                let count = Darwin.recv(self.fd, &buffer, buffer.count, 0)
+                if count > 0 {
+                    onData(Data(buffer[0..<count]))
+                } else {
+                    break
+                }
+            }
+        }
+        src.setCancelHandler {
+            Darwin.close(sock)
+        }
+        src.resume()
+        self.source = src
+    }
+
+    func stop() {
+        if let src = source {
+            source = nil
+            fd = -1
+            src.cancel()
+        } else if fd >= 0 {
+            Darwin.close(fd)
+            fd = -1
+        }
+    }
+
+    deinit {
+        stop()
+    }
+}
+
 enum AppGroupStore {
-    /// SideStore再署名時に書き換えられる実際のApp Group IDをプロファイルから自動取得
     static let suiteName: String = {
         if let url = Bundle.main.url(forResource: "embedded", withExtension: "mobileprovision"),
            let data = try? Data(contentsOf: url),
@@ -62,9 +161,13 @@ enum AppGroupStore {
     static let notifyName = "com.example.monstguide.arrowUpdated" as CFString
 
     static func saveArrow(_ state: SharedArrowState) {
-        guard let defaults = UserDefaults(suiteName: suiteName),
-              let data = try? JSONEncoder().encode(state) else { return }
-        defaults.set(data, forKey: arrowKey)
+        guard let data = try? JSONEncoder().encode(state) else { return }
+        // 1. 端末内UDPで即時送信（SideStore環境でも確実に到達）
+        LocalUDPLink.send(data, toPort: LocalUDPLink.arrowPort)
+        // 2. App Groups側も併用
+        if let defaults = UserDefaults(suiteName: suiteName) {
+            defaults.set(data, forKey: arrowKey)
+        }
         CFNotificationCenterPostNotification(
             CFNotificationCenterGetDarwinNotifyCenter(),
             CFNotificationName(notifyName),
@@ -81,18 +184,22 @@ enum AppGroupStore {
     }
 
     static func saveCalibration(_ calibration: BoardCalibration) {
-        guard let defaults = UserDefaults(suiteName: suiteName),
-              let data = try? JSONEncoder().encode(calibration) else { return }
-        defaults.set(data, forKey: calibrationKey)
+        guard let data = try? JSONEncoder().encode(calibration) else { return }
+        UserDefaults.standard.set(data, forKey: calibrationKey)
+        UserDefaults(suiteName: suiteName)?.set(data, forKey: calibrationKey)
+        LocalUDPLink.send(data, toPort: LocalUDPLink.calibrationPort)
     }
 
     static func loadCalibration() -> BoardCalibration {
-        guard let defaults = UserDefaults(suiteName: suiteName),
-              let data = defaults.data(forKey: calibrationKey),
-              let cal = try? JSONDecoder().decode(BoardCalibration.self, from: data) else {
-            return .defaultValue
+        if let data = UserDefaults(suiteName: suiteName)?.data(forKey: calibrationKey),
+           let cal = try? JSONDecoder().decode(BoardCalibration.self, from: data) {
+            return cal
         }
-        return cal
+        if let data = UserDefaults.standard.data(forKey: calibrationKey),
+           let cal = try? JSONDecoder().decode(BoardCalibration.self, from: data) {
+            return cal
+        }
+        return .defaultValue
     }
 }
 
@@ -103,7 +210,6 @@ struct ObstacleCircle {
 }
 
 enum TrajectoryCalculator {
-    /// 実機と同一のアスペクト比・ボール半径で壁反射軌道を厳密計算
     static func calculate(
         start: CGPoint,
         dirX: CGFloat,
@@ -134,7 +240,6 @@ enum TrajectoryCalculator {
             var nx: CGFloat = 0
             var ny: CGFloat = 0
 
-            // 壁との衝突判定（ボール中心が到達できる内側境界）
             if vx < -1e-6 {
                 let t = (minX - cx) / vx
                 if t > 1e-5 && t < bestT { bestT = t; nx = 1; ny = 0 }
@@ -182,7 +287,6 @@ enum TrajectoryCalculator {
             cy += vy * bestT
             points.append(CGPoint(x: cx, y: cy / aspectRatio))
 
-            // 完全弾性反射
             let dot = vx * nx + vy * ny
             vx -= 2 * dot * nx
             vy -= 2 * dot * ny
